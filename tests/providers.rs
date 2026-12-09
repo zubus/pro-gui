@@ -1,3 +1,4 @@
+use pro_gui::models::{GeminiStorage, RunMode};
 use pro_gui::providers::*;
 
 #[test]
@@ -56,7 +57,10 @@ fn gemini_4_neon_is_listed_with_long_decode_and_xhigh_thinking() {
     assert_eq!(default_reasoning_effort("gemini-4-carbon"), "high");
     assert_eq!(request_service_tier("gemini-4-neon", true), "priority");
     assert!(supports_priority("gemini-4-neon"));
-    assert!(use_background_mode("gemini-4-neon"));
+    assert_eq!(
+        run_mode("gemini-4-neon", GeminiStorage::Stored),
+        RunMode::Background
+    );
     assert!(
         model_groups()
             .iter()
@@ -85,9 +89,18 @@ fn priority_maps_onto_each_apis_tier_names() {
 }
 
 #[test]
-fn anthropic_is_stateless_while_the_other_apis_store_runs() {
-    assert!(!use_background_mode("claude-fable-5-2"));
-    assert!(!store_responses("claude-fable-5-2"));
-    assert!(use_background_mode("gpt-6-astra-pro"));
-    assert!(use_background_mode("gemini-4-argon"));
+fn anthropic_is_stateless_openai_stores_and_gemini_follows_the_setting() {
+    for storage in [GeminiStorage::Stored, GeminiStorage::Unstored] {
+        assert_eq!(run_mode("claude-fable-5-2", storage), RunMode::Foreground);
+        assert_eq!(run_mode("gpt-6-astra-pro", storage), RunMode::Background);
+        let gemini = match storage {
+            GeminiStorage::Stored => RunMode::Background,
+            GeminiStorage::Unstored => RunMode::Foreground,
+        };
+        for model in ["gemini-4-argon", "gemini-4-carbon"] {
+            assert_eq!(run_mode(model, storage), gemini, "{model} with {storage:?}");
+        }
+    }
+    assert!(RunMode::Background.background() && RunMode::Background.store());
+    assert!(!RunMode::Foreground.background() && !RunMode::Foreground.store());
 }

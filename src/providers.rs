@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::models::{ModelOption, RequestSpec, TurnSnapshot, WorkerEvent};
+use crate::models::{GeminiStorage, ModelOption, RequestSpec, RunMode, TurnSnapshot, WorkerEvent};
 use http::RequestError;
 
 const MAX_CREATE_ATTEMPTS: u32 = 5;
@@ -26,7 +26,7 @@ pub struct AttemptEvent {
 impl AttemptEvent {
     pub fn turn_id(&self) -> i64 {
         match &self.event {
-            WorkerEvent::Note { turn_id, .. } => *turn_id,
+            WorkerEvent::Note { turn_id, .. } | WorkerEvent::ParentMissing { turn_id } => *turn_id,
             WorkerEvent::Snapshot(snapshot) => snapshot.turn_id,
         }
     }
@@ -141,19 +141,13 @@ pub fn supports_priority(model: &str) -> bool {
     }
 }
 
-pub fn use_background_mode(model: &str) -> bool {
-    match Provider::of(model) {
-        Provider::OpenAi => openai::use_background_mode(),
-        Provider::Gemini => true,
-        Provider::Anthropic => false,
-    }
-}
-
-pub fn store_responses(model: &str) -> bool {
-    match Provider::of(model) {
-        Provider::OpenAi => openai::store_responses(),
-        Provider::Gemini => true,
-        Provider::Anthropic => false,
+#[must_use]
+pub fn run_mode(model: &str, gemini: GeminiStorage) -> RunMode {
+    match (Provider::of(model), gemini) {
+        (Provider::OpenAi, _) | (Provider::Gemini, GeminiStorage::Stored) => RunMode::Background,
+        (Provider::Gemini, GeminiStorage::Unstored) | (Provider::Anthropic, _) => {
+            RunMode::Foreground
+        }
     }
 }
 
@@ -206,7 +200,7 @@ pub fn spawn_cancel_turn(
         send_note(
             &tx,
             turn_id,
-            "Cancel requested, stopping before the run starts...".to_owned(),
+            "Cancel requested, stopping the run...".to_owned(),
         );
         return;
     };
@@ -283,12 +277,19 @@ fn ended_snapshot(turn_id: i64, status: &str, error_text: String) -> TurnSnapsho
     }
 }
 
+fn run_not_found(api_name: &str) -> String {
+    format!(
+        "{api_name} cannot find this run with the current API key. If the key changed, the run belongs to the old key's project. Use Send again to run the message with the current key."
+    )
+}
+
 fn create_with_retry<T>(
     tx: &Sender<WorkerEvent>,
     turn_id: i64,
     api_name: &str,
     note: &str,
     mut create: impl FnMut() -> Result<T, RequestError>,
+    parent_missing: impl FnOnce() -> bool,
 ) -> Option<T> {
     let cancelled = || {
         let _ = tx.send(WorkerEvent::Snapshot(ended_snapshot(
@@ -310,6 +311,14 @@ fn create_with_retry<T>(
         };
         let retry = err.retryable && err.safe_to_retry_create;
         if !retry || attempt == MAX_CREATE_ATTEMPTS {
+            if err.is_rejected_request() && parent_missing() {
+                if is_cancelled(turn_id) {
+                    cancelled();
+                } else {
+                    let _ = tx.send(WorkerEvent::ParentMissing { turn_id });
+                }
+                return None;
+            }
             let message = if retry {
                 format!(
                     "{} Gave up after {MAX_CREATE_ATTEMPTS} attempts. Use Send again to retry.",
@@ -380,3 +389,6 @@ fn tagged_sender(out: Sender<AttemptEvent>, attempt: u64) -> Sender<WorkerEvent>
     });
     tx
 }
+
+#[cfg(test)]
+mod tests;

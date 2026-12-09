@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::sync::mpsc;
 
 use super::*;
-use crate::models::{HistoryMessage, HistoryRole};
+use crate::models::{HistoryMessage, HistoryRole, RunMode};
 
 fn spec() -> RequestSpec {
     RequestSpec {
@@ -15,6 +15,7 @@ fn spec() -> RequestSpec {
         service_tier: "auto".to_owned(),
         history: Vec::new(),
         previous_response_id: None,
+        mode: RunMode::Foreground,
     }
 }
 

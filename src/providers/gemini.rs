@@ -4,7 +4,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::CONTENT_LENGTH;
 use serde_json::{Value, json};
 
@@ -12,7 +12,9 @@ use super::http::{self, RequestError};
 use super::{
     NOTE_SPACING, ended_snapshot, is_terminal_status, send_note, snapshot_spacing, split_data_url,
 };
-use crate::models::{ModelOption, RequestSpec, TurnSnapshot, WorkerEvent, format_compact_count};
+use crate::models::{
+    ModelOption, RequestSpec, RunMode, TurnSnapshot, WorkerEvent, format_compact_count,
+};
 
 const NEON_MODEL: &str = "gemini-4-neon";
 const CARBON_MODEL: &str = "gemini-4-carbon";
@@ -29,6 +31,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_EMPTY_STREAMS: u32 = 3;
 const MAX_BACKOFF_SECONDS: u64 = 30;
+const UNSTORED_RUN_LOST: &str = "This chat is not stored on Google, so the run cannot be picked up again. Use Send again to retry.";
 
 const MODEL_OPTIONS: &[ModelOption] = &[
     ModelOption {
@@ -89,7 +92,10 @@ pub fn request_service_tier(use_priority_processing: bool) -> &'static str {
 }
 
 pub fn spawn_new_turn(tx: Sender<WorkerEvent>, turn_id: i64, spec: RequestSpec, api_key: String) {
-    thread::spawn(move || run_new_turn(tx, turn_id, spec, api_key));
+    thread::spawn(move || match spec.mode {
+        RunMode::Background => run_new_turn(tx, turn_id, spec, api_key),
+        RunMode::Foreground => run_unstored_turn(&tx, turn_id, &spec, &api_key),
+    });
 }
 
 pub fn spawn_resume_turn(
@@ -145,6 +151,11 @@ fn run_new_turn(tx: Sender<WorkerEvent>, turn_id: i64, spec: RequestSpec, api_ke
         "Gemini",
         "Submitting background interaction...",
         || create_interaction(&client, &api_key, &spec),
+        || {
+            spec.previous_response_id
+                .as_deref()
+                .is_some_and(|parent| interaction_is_gone(&client, &api_key, parent))
+        },
     ) else {
         return;
     };
@@ -165,6 +176,61 @@ fn run_new_turn(tx: Sender<WorkerEvent>, turn_id: i64, spec: RequestSpec, api_ke
             spawn_cancel_turn(tx.clone(), turn_id, id.clone(), api_key.clone());
         }
         follow_interaction(&tx, turn_id, &client, &id, &api_key, &status);
+    }
+}
+
+fn run_unstored_turn(tx: &Sender<WorkerEvent>, turn_id: i64, spec: &RequestSpec, api_key: &str) {
+    let client = http::foreground_stream_client();
+    let mut live = LiveRun::new(turn_id, "", "in_progress");
+    live.foreground = true;
+    let mut token: Option<String> = None;
+
+    loop {
+        let note = match token {
+            None => "Sending to Gemini without storing the chat...".to_owned(),
+            Some(_) => format!("Continuing the run, part {}...", live.hops + 1),
+        };
+        let Some(response) = super::create_with_retry(
+            tx,
+            turn_id,
+            "Gemini",
+            &note,
+            || open_unstored(&client, api_key, spec, token.as_deref()),
+            || false,
+        ) else {
+            return;
+        };
+        live.begin_hop();
+        let end = read_events(http::CancellableBody::new(response, turn_id), tx, &mut live);
+        match live.after_hop(end) {
+            HopEnd::Continue(next) => token = Some(next),
+            HopEnd::Done(snapshot) => {
+                let _ = tx.send(WorkerEvent::Snapshot(snapshot));
+                return;
+            }
+        }
+    }
+}
+
+fn open_unstored(
+    client: &Client,
+    api_key: &str,
+    spec: &RequestSpec,
+    token: Option<&str>,
+) -> Result<Response, RequestError> {
+    http::throttle();
+    let response = authorized(client.post(INTERACTIONS_URL), api_key)
+        .json(&hop_body(spec, token))
+        .send()
+        .map_err(http::classify_transport_error)?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(response)
+    } else {
+        Err(http::status_error(
+            status,
+            &response.text().unwrap_or_default(),
+        ))
     }
 }
 
@@ -191,7 +257,7 @@ fn follow_interaction(
         }
 
         let wait = match end {
-            StreamEnd::Finished => break,
+            StreamEnd::Finished | StreamEnd::Cancelled => break,
             StreamEnd::Unavailable(reason) => {
                 live.polling = Some(reason);
                 continue;
@@ -231,9 +297,15 @@ fn follow_interaction(
 
 enum StreamEnd {
     Finished,
+    Cancelled,
     Closed,
     Interrupted(String),
     Unavailable(String),
+}
+
+enum HopEnd {
+    Continue(String),
+    Done(TurnSnapshot),
 }
 
 fn stream_events(tx: &Sender<WorkerEvent>, api_key: &str, live: &mut LiveRun) -> StreamEnd {
@@ -283,9 +355,15 @@ fn read_events(
     let mut event_id = String::new();
 
     loop {
+        if live.foreground && super::is_cancelled(live.turn_id) {
+            return StreamEnd::Cancelled;
+        }
         raw.clear();
         let at_end = match reader.read_until(b'\n', &mut raw) {
             Ok(read) => read == 0,
+            Err(_) if live.foreground && super::is_cancelled(live.turn_id) => {
+                return StreamEnd::Cancelled;
+            }
             Err(err) => return StreamEnd::Interrupted(format!("read failed: {err}")),
         };
         let line = String::from_utf8_lossy(&raw);
@@ -365,7 +443,12 @@ fn finish(tx: &Sender<WorkerEvent>, client: &Client, api_key: &str, live: &mut L
                 backoff = next_backoff(backoff);
             }
             Err(err) => {
-                let _ = tx.send(WorkerEvent::Snapshot(live.failed(err.message)));
+                let message = if err.is_not_found() {
+                    super::run_not_found("Gemini")
+                } else {
+                    err.message
+                };
+                let _ = tx.send(WorkerEvent::Snapshot(live.failed(message)));
                 return;
             }
         }
@@ -394,10 +477,22 @@ fn retrieve_interaction(client: &Client, api_key: &str, id: &str) -> Result<Valu
         .and_then(http::parse_json::<Value>)
 }
 
+fn interaction_is_gone(client: &Client, api_key: &str, id: &str) -> bool {
+    retrieve_interaction(client, api_key, id).is_err_and(|err| err.is_not_found())
+}
+
 fn authorized(request: RequestBuilder, api_key: &str) -> RequestBuilder {
     request
         .header("x-goog-api-key", api_key)
         .header("Api-Revision", API_REVISION)
+}
+
+fn hop_body(spec: &RequestSpec, token: Option<&str>) -> Value {
+    let mut body = request_body(spec);
+    if let Some(token) = token {
+        body["continuation_token"] = json!(token);
+    }
+    body
 }
 
 fn request_body(spec: &RequestSpec) -> Value {
@@ -419,8 +514,8 @@ fn request_body(spec: &RequestSpec) -> Value {
     let mut body = json!({
         "model": spec.model,
         "input": input,
-        "background": true,
-        "store": true,
+        "background": spec.mode.background(),
+        "store": spec.mode.store(),
         "generation_config": {
             "max_output_tokens": spec.max_output_tokens.clamp(1_024, max_output_tokens(&spec.model)),
             "thinking_level": spec.reasoning_effort,
@@ -428,6 +523,9 @@ fn request_body(spec: &RequestSpec) -> Value {
         }
     });
 
+    if spec.mode == RunMode::Foreground {
+        body["stream"] = json!(true);
+    }
     if !spec.instructions.trim().is_empty() {
         body["system_instruction"] = json!(spec.instructions);
     }
@@ -458,6 +556,11 @@ struct LiveRun {
     note: String,
     note_at: Option<Instant>,
     polling: Option<String>,
+    foreground: bool,
+    hops: u32,
+    index_base: u64,
+    usage_base: Usage,
+    continuation: Option<String>,
 }
 
 struct LiveStep {
@@ -491,6 +594,48 @@ impl LiveRun {
             note: String::new(),
             note_at: None,
             polling: None,
+            foreground: false,
+            hops: 0,
+            index_base: 0,
+            usage_base: Usage::default(),
+            continuation: None,
+        }
+    }
+
+    fn begin_hop(&mut self) {
+        self.index_base = self.steps.keys().next_back().map_or(0, |last| last + 1);
+        self.usage_base = self.usage;
+        self.continuation = None;
+        "in_progress".clone_into(&mut self.status);
+        self.hops += 1;
+    }
+
+    fn after_hop(&mut self, end: StreamEnd) -> HopEnd {
+        let problem = match end {
+            StreamEnd::Cancelled => return HopEnd::Done(self.ended("cancelled", None)),
+            StreamEnd::Finished | StreamEnd::Closed => None,
+            StreamEnd::Interrupted(reason) => {
+                Some(format!("The connection to Gemini dropped ({reason})."))
+            }
+            StreamEnd::Unavailable(message) => Some(message),
+        };
+        match (problem, self.status.as_str()) {
+            (None, "requires_continuation") => match self.continuation.take() {
+                Some(token) => HopEnd::Continue(token),
+                None => HopEnd::Done(
+                    self.failed(
+                        "Gemini paused the run for another request but sent no continuation token."
+                            .to_owned(),
+                    ),
+                ),
+            },
+            (None, status) if is_terminal_status(status) => HopEnd::Done(self.finished()),
+            (problem, _) => {
+                let problem = problem.unwrap_or_else(|| {
+                    "The stream ended before Gemini finished the run.".to_owned()
+                });
+                HopEnd::Done(self.failed(format!("{problem} {UNSTORED_RUN_LOST}")))
+            }
         }
     }
 
@@ -509,7 +654,10 @@ impl LiveRun {
     }
 
     fn apply(&mut self, event: &Value) -> Applied {
-        let index = event.get("index").and_then(Value::as_u64);
+        let index = event
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|index| index + self.index_base);
         let mut text_event = false;
 
         let applied = match event
@@ -520,6 +668,7 @@ impl LiveRun {
             kind @ ("interaction.created" | "interaction.completed") => {
                 if let Some(interaction) = event.get("interaction") {
                     self.absorb(interaction.get("status"), interaction.get("usage"));
+                    self.keep_continuation(interaction.get("continuation_token"));
                 }
                 if kind == "interaction.completed" {
                     Applied::Completed
@@ -529,6 +678,7 @@ impl LiveRun {
             }
             "interaction.status_update" => {
                 self.absorb(event.get("status"), event.get("usage"));
+                self.keep_continuation(event.get("continuation_token"));
                 Applied::Continue
             }
             "step.start" => {
@@ -632,7 +782,16 @@ impl LiveRun {
             if usage.thought.is_some() {
                 self.thought_len_at_usage = self.text_lens().0;
             }
-            self.usage = usage;
+            self.usage = self.usage_base.plus(usage);
+        }
+    }
+
+    fn keep_continuation(&mut self, token: Option<&Value>) {
+        if let Some(token) = token
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+        {
+            self.continuation = Some(token.to_owned());
         }
     }
 
@@ -807,7 +966,7 @@ impl LiveRun {
         };
         TurnSnapshot {
             turn_id: self.turn_id,
-            response_id: Some(self.id.clone()),
+            response_id: (!self.id.is_empty()).then(|| self.id.clone()),
             model: None,
             status: self.pending_status(),
             thinking_text: String::new(),
@@ -869,13 +1028,26 @@ impl LiveRun {
     }
 
     fn failed(&self, message: String) -> TurnSnapshot {
+        self.ended("failed", Some(message))
+    }
+
+    fn ended(&self, status: &str, error_text: Option<String>) -> TurnSnapshot {
         let (thinking_text, answer_text) = self.best_text();
         TurnSnapshot {
-            status: "failed".to_owned(),
+            status: status.to_owned(),
             thinking_text,
             answer_text,
-            error_text: Some(message),
+            error_text,
             ..self.snapshot_without_text()
+        }
+    }
+
+    fn finished(&self) -> TurnSnapshot {
+        TurnSnapshot {
+            error_text: final_error_text(&self.status, &[]),
+            output_tokens: self.usage.billed_output(),
+            reasoning_tokens: self.usage.thought,
+            ..self.ended(&self.status, None)
         }
     }
 }
@@ -978,6 +1150,18 @@ impl Usage {
 
     fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    fn plus(self, other: Self) -> Self {
+        let add = |left: Option<i64>, right: Option<i64>| match (left, right) {
+            (None, None) => None,
+            (left, right) => Some(left.unwrap_or(0) + right.unwrap_or(0)),
+        };
+        Self {
+            input: add(self.input, other.input),
+            output: add(self.output, other.output),
+            thought: add(self.thought, other.thought),
+        }
     }
 
     fn billed_output(&self) -> Option<i64> {

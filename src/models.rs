@@ -164,6 +164,31 @@ pub struct HistoryMessage {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GeminiStorage {
+    #[default]
+    Stored,
+    Unstored,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunMode {
+    Background,
+    Foreground,
+}
+
+impl RunMode {
+    #[must_use]
+    pub fn background(self) -> bool {
+        self == Self::Background
+    }
+
+    #[must_use]
+    pub fn store(self) -> bool {
+        self == Self::Background
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RequestSpec {
     pub model: String,
@@ -175,6 +200,7 @@ pub struct RequestSpec {
     pub service_tier: String,
     pub history: Vec<HistoryMessage>,
     pub previous_response_id: Option<String>,
+    pub mode: RunMode,
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +236,7 @@ pub struct TurnSnapshot {
 pub enum WorkerEvent {
     Note { turn_id: i64, message: String },
     Snapshot(TurnSnapshot),
+    ParentMissing { turn_id: i64 },
 }
 
 #[derive(Clone)]
@@ -222,6 +249,7 @@ pub struct AppSettings {
     pub render_latex_blocks: bool,
     pub auto_resend_failed_answers: bool,
     pub use_priority_processing: bool,
+    pub gemini_storage: GeminiStorage,
     pub enter_sends: bool,
     pub show_request_chips: bool,
     pub font_size: f32,
@@ -240,6 +268,7 @@ impl Default for AppSettings {
             render_latex_blocks: true,
             auto_resend_failed_answers: false,
             use_priority_processing: true,
+            gemini_storage: GeminiStorage::Stored,
             enter_sends: false,
             show_request_chips: true,
             font_size: 14.0,
@@ -264,6 +293,7 @@ impl fmt::Debug for AppSettings {
                 &self.auto_resend_failed_answers,
             )
             .field("use_priority_processing", &self.use_priority_processing)
+            .field("gemini_storage", &self.gemini_storage)
             .field("enter_sends", &self.enter_sends)
             .field("show_request_chips", &self.show_request_chips)
             .field("font_size", &self.font_size)

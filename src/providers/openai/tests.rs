@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::RunMode;
 
 #[test]
 fn pro_options_map_to_their_base_model_in_pro_mode() {
@@ -77,6 +78,7 @@ fn openai_request_carries_pdf_as_input_file_and_images_as_input_image() {
         service_tier: "default".to_owned(),
         history: Vec::new(),
         previous_response_id: None,
+        mode: RunMode::Background,
     });
     assert_eq!(
         body["input"],

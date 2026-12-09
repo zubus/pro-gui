@@ -30,25 +30,27 @@ impl ProGuiApp {
                 if setting_toggle(
                     ui,
                     &mut self.render_markdown_answers,
-                    true,
                     "Markdown and code rendering",
                     "Format answers and thinking as Markdown with code blocks.",
                 ) {
                     changed.push(("render_markdown_answers", self.render_markdown_answers));
                 }
-                if setting_toggle(
-                    ui,
-                    &mut self.render_latex_blocks,
-                    self.render_markdown_answers,
-                    "LaTeX math blocks",
-                    "Typeset math blocks. Needs Markdown rendering.",
-                ) {
+                let latex_changed = ui
+                    .add_enabled_ui(self.render_markdown_answers, |ui| {
+                        setting_toggle(
+                            ui,
+                            &mut self.render_latex_blocks,
+                            "LaTeX math blocks",
+                            "Typeset math blocks. Needs Markdown rendering.",
+                        )
+                    })
+                    .inner;
+                if latex_changed {
                     changed.push(("render_latex_blocks", self.render_latex_blocks));
                 }
                 if setting_toggle(
                     ui,
                     &mut self.show_request_chips,
-                    true,
                     "Show request parameter chips",
                     "Echo the exact parameters each turn was sent with.",
                 ) {
@@ -59,7 +61,6 @@ impl ProGuiApp {
                 if setting_toggle(
                     ui,
                     &mut self.enter_sends,
-                    true,
                     "Enter sends the prompt",
                     "Shift+Enter inserts a newline. When off, Cmd+Enter sends.",
                 ) {
@@ -68,7 +69,6 @@ impl ProGuiApp {
                 if setting_toggle(
                     ui,
                     &mut self.use_priority_processing,
-                    true,
                     "Priority processing by default",
                     "service_tier=priority for new chats: faster, premium pricing. Each message can override it in the composer.",
                 ) {
@@ -77,11 +77,24 @@ impl ProGuiApp {
                 if setting_toggle(
                     ui,
                     &mut self.auto_resend_failed_answers,
-                    true,
                     "Auto resend once on failure",
                     "Send a failed turn again once, when it failed before any answer text arrived.",
                 ) {
                     changed.push(("auto_resend_failed_answers", self.auto_resend_failed_answers));
+                }
+                let mut stored = self.gemini_storage == GeminiStorage::Stored;
+                if setting_toggle(
+                    ui,
+                    &mut stored,
+                    "Store Gemini chats on Google",
+                    "Off sends store=false: nothing stays in your Google project or AI Studio Logs. Earlier messages then go as text without their images, and a run is lost if the app quits or the connection drops.",
+                ) {
+                    self.gemini_storage = if stored {
+                        GeminiStorage::Stored
+                    } else {
+                        GeminiStorage::Unstored
+                    };
+                    changed.push(("store_gemini_chats", stored));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -716,15 +729,11 @@ pub(super) fn settings_section(ui: &mut egui::Ui, title: &str) {
 pub(super) fn setting_toggle(
     ui: &mut egui::Ui,
     value: &mut bool,
-    enabled: bool,
     title: &str,
     detail: &str,
 ) -> bool {
     let changed = ui
-        .add_enabled(
-            enabled,
-            egui::Checkbox::new(value, RichText::new(title).color(TEXT_BODY)),
-        )
+        .checkbox(value, RichText::new(title).color(TEXT_BODY))
         .changed();
     ui.horizontal(|ui| {
         ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);

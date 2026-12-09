@@ -4,8 +4,8 @@ use anyhow::{Context as _, Result};
 use rusqlite::{Connection, params};
 
 use crate::models::{
-    AppSettings, AttachmentMeta, BlockRange, Conversation, Folder, NewTurn, Turn, TurnSnapshot,
-    now_string,
+    AppSettings, AttachmentMeta, BlockRange, Conversation, Folder, GeminiStorage, NewTurn, RunMode,
+    Turn, TurnSnapshot, now_string,
 };
 use crate::providers;
 
@@ -738,6 +738,14 @@ impl Database {
         Ok(())
     }
 
+    pub fn clear_turn_parent(&self, turn_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE turns SET parent_response_id = NULL WHERE id = ?",
+            params![turn_id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_conversation_context(
         &self,
         conversation_id: i64,
@@ -971,7 +979,12 @@ impl Database {
         })
     }
 
-    pub fn reset_turn_for_retry(&self, turn_id: i64, service_tier: &str) -> Result<()> {
+    pub fn reset_turn_for_retry(
+        &self,
+        turn_id: i64,
+        service_tier: &str,
+        mode: RunMode,
+    ) -> Result<()> {
         self.atomically(|_| {
             let now = now_string();
             self.conn.execute(
@@ -982,6 +995,8 @@ impl Database {
                     thinking_text = '',
                     answer_text = '',
                     service_tier = ?,
+                    background = ?,
+                    store = ?,
                     status = 'queued',
                     error_text = NULL,
                     input_tokens = NULL,
@@ -991,7 +1006,14 @@ impl Database {
                     updated_at = ?
                 WHERE id = ?
                 ",
-                params![service_tier, now, now, turn_id],
+                params![
+                    service_tier,
+                    mode.background(),
+                    mode.store(),
+                    now,
+                    now,
+                    turn_id
+                ],
             )?;
             self.conn.execute(
                 "
@@ -1034,6 +1056,13 @@ impl Database {
                 }
                 "use_priority_processing" => {
                     settings.use_priority_processing = parse_bool_setting(&value);
+                }
+                "store_gemini_chats" => {
+                    settings.gemini_storage = if parse_bool_setting(&value) {
+                        GeminiStorage::Stored
+                    } else {
+                        GeminiStorage::Unstored
+                    };
                 }
                 "enter_sends" => {
                     settings.enter_sends = parse_bool_setting(&value);
