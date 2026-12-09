@@ -1039,6 +1039,21 @@ fn each_platform_keeps_its_data_in_the_usual_place() {
         data_directory("windows", Some(home.clone()), appdata),
         Some(PathBuf::from(r"C:\Users\al\AppData\Roaming").join("Pro GUI"))
     );
-    assert_eq!(data_directory("windows", Some(home), no_variables), None);
+    assert_eq!(
+        data_directory("windows", Some(home.clone()), no_variables),
+        None
+    );
     assert_eq!(data_directory("linux", None, no_variables), None);
+
+    let empty = |_: &str| Some(std::ffi::OsString::new());
+    assert_eq!(
+        data_directory("linux", Some(home.clone()), empty),
+        Some(home.join(".local/share").join("pro-gui")),
+        "an empty XDG_DATA_HOME must not move the data to the current folder"
+    );
+    assert_eq!(data_directory("windows", Some(home), empty), None);
+    assert_eq!(
+        data_directory("macos", Some(PathBuf::new()), no_variables),
+        None
+    );
 }

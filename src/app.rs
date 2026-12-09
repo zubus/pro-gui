@@ -1,6 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -899,11 +898,16 @@ fn data_directory(
     home: Option<PathBuf>,
     variable: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    match os {
-        "windows" => variable("APPDATA").map(|appdata| PathBuf::from(appdata).join("Pro GUI")),
-        "macos" => home.map(|home| home.join("Library/Application Support/Pro GUI")),
-        _ => variable("XDG_DATA_HOME")
+    let set = |name: &str| {
+        variable(name)
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
+    };
+    let home = home.filter(|home| !home.as_os_str().is_empty());
+    match os {
+        "windows" => set("APPDATA").map(|appdata| appdata.join("Pro GUI")),
+        "macos" => home.map(|home| home.join("Library/Application Support/Pro GUI")),
+        _ => set("XDG_DATA_HOME")
             .or_else(|| home.map(|home| home.join(".local/share")))
             .map(|base| base.join("pro-gui")),
     }
