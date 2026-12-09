@@ -36,7 +36,18 @@ fn answered(model: &str, response_id: &str, prompt: &str, answer: &str) -> Turn 
         model: model.to_owned(),
         response_id: Some(response_id.to_owned()),
         answer_text: answer.to_owned(),
+        background: true,
+        store: true,
         ..turn_with(prompt, 0)
+    }
+}
+
+fn unstored(turn: Turn) -> Turn {
+    Turn {
+        response_id: None,
+        background: false,
+        store: false,
+        ..turn
     }
 }
 
@@ -55,6 +66,32 @@ fn each_api_continues_its_own_chain() {
         Some("v1_2")
     );
     assert_eq!(chain_parent(&turns[..1], Provider::Gemini), None);
+}
+
+#[test]
+fn a_reply_google_did_not_store_ends_the_chain_until_a_stored_one_follows() {
+    let mut turns = vec![
+        answered("gemini-4-carbon", "v1_1", "First?", "One."),
+        unstored(answered("gemini-4-carbon", "", "Second?", "Two.")),
+    ];
+    assert_eq!(chain_parent(&turns, Provider::Gemini), None);
+    let foreign = foreign_exchanges(&turns, None, Provider::Gemini, &HashMap::new());
+    for text in ["First?", "One.", "Second?", "Two."] {
+        assert!(foreign.contains(text), "{text} should be sent as text");
+    }
+
+    turns.push(answered("gemini-4-carbon", "v1_3", "Third?", "Three."));
+    assert_eq!(
+        chain_parent(&turns, Provider::Gemini).as_deref(),
+        Some("v1_3")
+    );
+
+    let claude = Turn {
+        background: false,
+        store: false,
+        ..answered("claude-fable-5-2", "msg_1", "Fourth?", "Four.")
+    };
+    assert_eq!(chain_parent(&[claude], Provider::Anthropic), None);
 }
 
 #[test]
@@ -82,6 +119,79 @@ fn switching_api_carries_the_exchanges_its_chain_never_saw() {
         ""
     );
     assert_eq!(request_prompt(String::new(), "Hi".to_owned()), "Hi");
+}
+
+#[test]
+fn a_lost_chain_sends_every_earlier_exchange_as_text() {
+    let mut failed = answered("gemini-4-neon", "v1_3", "Third?", "");
+    failed.status = "failed".to_owned();
+    let turns = [
+        answered("gemini-4-neon", "v1_1", "First?", "One."),
+        answered("gpt-6-astra-pro", "resp_2", "Second?", "Two."),
+        failed,
+    ];
+
+    let unchained = foreign_exchanges(&turns, None, Provider::Gemini, &HashMap::new());
+    assert!(
+        unchained.starts_with("Earlier messages in this conversation are not in your history.")
+    );
+    for expected in [
+        "<user>\nFirst?\n</user>\n<assistant model=\"gemini-4-neon\">\nOne.\n</assistant>",
+        "<user>\nSecond?\n</user>\n<assistant model=\"gpt-6-astra-pro\">\nTwo.\n</assistant>",
+    ] {
+        assert!(unchained.contains(expected), "{unchained}");
+    }
+    assert!(!unchained.contains("Third?"));
+
+    let chained = foreign_exchanges(&turns, Some("v1_1"), Provider::Gemini, &HashMap::new());
+    assert!(chained.contains("Second?") && !chained.contains("First?"));
+}
+
+#[test]
+fn a_lost_chain_finds_the_repository_context_it_carried() {
+    let packed = "# Repository context: app\nfn main() {}";
+    let (prompt, prefix_len, ranges) = assemble_blocks(
+        &[
+            PromptBlock::new(REPOSITORY_CONTEXT_LABEL.to_owned(), packed.to_owned()),
+            PromptBlock::new("crash log".to_owned(), "panic at line 7".to_owned()),
+        ],
+        "First?",
+    );
+    let first = Turn {
+        id: 1,
+        response_id: Some("v1_1".to_owned()),
+        ..turn_with(&prompt, prefix_len)
+    };
+    let second = Turn {
+        id: 2,
+        response_id: Some("v1_2".to_owned()),
+        parent_response_id: Some("v1_1".to_owned()),
+        ..turn_with("Second?", 0)
+    };
+    let detached = Turn {
+        id: 3,
+        response_id: Some("v1_3".to_owned()),
+        ..turn_with("Third?", 0)
+    };
+    let turns = [first, second, detached];
+    let ranges = HashMap::from([(1, ranges)]);
+
+    assert_eq!(
+        carried_context(&turns, "v1_2", &ranges).as_deref(),
+        Some(packed)
+    );
+    assert_eq!(carried_context(&turns, "v1_3", &ranges), None);
+    assert_eq!(carried_context(&turns, "v1_gone", &ranges), None);
+
+    let legacy = turn_with(
+        &format!("{PACKED_CONTEXT_HEADER}app\nfn main() {{}}\n\n{PACKED_CONTEXT_SEPARATOR}Why?"),
+        0,
+    );
+    assert_eq!(
+        repository_context_of(&legacy, None),
+        Some("# Repository context: app\nfn main() {}\n\n")
+    );
+    assert_eq!(repository_context_of(&turns[1], None), None);
 }
 
 #[test]

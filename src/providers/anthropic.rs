@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Instant;
@@ -100,6 +100,7 @@ fn run_new_turn(tx: Sender<WorkerEvent>, turn_id: i64, spec: RequestSpec, api_ke
         "Anthropic",
         "Sending the request to Anthropic...",
         || create_message(&api_key, &spec),
+        || false,
     ) else {
         return;
     };
@@ -203,7 +204,7 @@ enum StreamEnd {
 
 fn read_stream(tx: &Sender<WorkerEvent>, turn_id: i64, response: Response) {
     let mut live = LiveRun::new(turn_id);
-    match read_events(BufReader::new(response), tx, &mut live) {
+    match read_events(http::CancellableBody::new(response, turn_id), tx, &mut live) {
         StreamEnd::Finished => {
             let _ = tx.send(WorkerEvent::Snapshot(live.settle()));
         }
@@ -237,6 +238,7 @@ fn read_events(
         raw.clear();
         let at_end = match reader.read_until(b'\n', &mut raw) {
             Ok(read) => read == 0,
+            Err(_) if super::is_cancelled(live.turn_id) => return StreamEnd::Cancelled,
             Err(err) => {
                 return StreamEnd::StreamError(format!("Reading the stream failed: {err}"));
             }

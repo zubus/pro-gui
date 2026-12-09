@@ -14,6 +14,7 @@ fn spec() -> RequestSpec {
         service_tier: "standard".to_owned(),
         history: Vec::new(),
         previous_response_id: None,
+        mode: RunMode::Background,
     }
 }
 
@@ -434,4 +435,193 @@ fn gemini_and_gemma_ids_are_routed_here() {
         Some(("image/jpeg", "/9j/"))
     );
     assert_eq!(split_data_url("https://example.com/cat.png"), None);
+}
+
+const RECORDED_UNSTORED_STREAM: &str = r#"event: interaction.created
+data: {"interaction":{"object":"interaction","model":"gemini-4-carbon"},"event_type":"interaction.created"}
+
+event: interaction.status_update
+data: {"status":"in_progress","event_type":"interaction.status_update"}
+
+event: step.start
+data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":0,"delta":{"signature":"EqoBCqcB","type":"thought_signature"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":0,"event_type":"step.stop"}
+
+event: step.start
+data: {"index":1,"step":{"type":"model_output"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":1,"delta":{"text":"ok","type":"text"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":1,"event_type":"step.stop"}
+
+event: interaction.completed
+data: {"interaction":{"status":"completed","usage":{"total_tokens":43,"total_input_tokens":41,"input_tokens_by_modality":[{"modality":"text","tokens":41}],"total_cached_tokens":0,"total_output_tokens":2,"output_tokens_by_modality":[{"modality":"text","tokens":2}],"total_tool_use_tokens":0,"total_thought_tokens":0,"initial_input_tokens":41},"created":"2026-12-09T13:18:59Z","updated":"2026-12-09T13:18:59Z","service_tier":"standard","object":"interaction","model":"gemini-4-carbon"},"event_type":"interaction.completed"}
+
+event: done
+data: [DONE]
+"#;
+
+const CAPPED_HOP: &str = concat!(
+    "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"**Planning**\"}]}}\n\n",
+    "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"The first hop stops mid\"}]}}\n\n",
+    "data: {\"event_type\":\"interaction.status_update\",\"status\":\"requires_continuation\",\"continuation_token\":\"tok_1\"}\n\n",
+    "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_continuation\",\"usage\":{\"total_input_tokens\":100,\"total_output_tokens\":30000,\"total_thought_tokens\":35536}}}\n\n",
+);
+
+const FINAL_HOP: &str = concat!(
+    "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\" sentence and the second one ends it.\"}]}}\n\n",
+    "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\",\"usage\":{\"total_input_tokens\":65636,\"total_output_tokens\":500}}}\n\n",
+);
+
+fn unstored_run(turn_id: i64) -> LiveRun {
+    let mut live = LiveRun::new(turn_id, "", "in_progress");
+    live.foreground = true;
+    live.begin_hop();
+    live
+}
+
+fn done(end: HopEnd) -> TurnSnapshot {
+    match end {
+        HopEnd::Done(snapshot) => snapshot,
+        HopEnd::Continue(token) => panic!("the run should have ended, it continued with {token}"),
+    }
+}
+
+#[test]
+fn an_unstored_turn_streams_in_the_foreground_without_a_chain() {
+    assert!(request_body(&spec()).get("stream").is_none());
+
+    let unstored = RequestSpec {
+        mode: RunMode::Foreground,
+        ..spec()
+    };
+    let body = request_body(&unstored);
+    assert_eq!(body["store"], false);
+    assert_eq!(body["background"], false);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["input"], "Prove it.");
+    for absent in ["previous_interaction_id", "continuation_token"] {
+        assert!(body.get(absent).is_none(), "{absent} should be omitted");
+    }
+
+    let next = hop_body(&unstored, Some("tok_1"));
+    assert_eq!(next["continuation_token"], "tok_1");
+    assert_eq!(next["input"], body["input"]);
+    assert_eq!(next["generation_config"], body["generation_config"]);
+    assert_eq!(next["store"], false);
+}
+
+#[test]
+fn a_recorded_unstored_stream_settles_without_fetching_the_run() {
+    let (tx, rx) = mpsc::channel();
+    let mut live = unstored_run(1);
+    let end = read_events(Cursor::new(RECORDED_UNSTORED_STREAM), &tx, &mut live);
+    let snapshot = done(live.after_hop(end));
+
+    assert_eq!(snapshot.status, "completed");
+    assert_eq!(snapshot.answer_text, "ok");
+    assert_eq!(snapshot.response_id, None);
+    assert_eq!(snapshot.error_text, None);
+    assert_eq!(snapshot.input_tokens, Some(41));
+    assert_eq!(snapshot.output_tokens, Some(2));
+    assert!(rx.try_iter().all(|event| match event {
+        WorkerEvent::Snapshot(snapshot) => snapshot.response_id.is_none(),
+        _ => true,
+    }));
+}
+
+#[test]
+fn a_capped_hop_continues_with_its_token_and_the_hops_add_up() {
+    let (tx, _rx) = mpsc::channel();
+    let mut live = unstored_run(1);
+    let end = read_events(Cursor::new(CAPPED_HOP), &tx, &mut live);
+    match live.after_hop(end) {
+        HopEnd::Continue(token) => assert_eq!(token, "tok_1"),
+        HopEnd::Done(snapshot) => panic!("the run should continue, it ended {}", snapshot.status),
+    }
+
+    live.begin_hop();
+    let end = read_events(Cursor::new(FINAL_HOP), &tx, &mut live);
+    let snapshot = done(live.after_hop(end));
+    assert_eq!(snapshot.status, "completed");
+    assert_eq!(snapshot.thinking_text, "**Planning**");
+    assert_eq!(
+        snapshot.answer_text,
+        "The first hop stops mid sentence and the second one ends it."
+    );
+    assert_eq!(snapshot.input_tokens, Some(65_736));
+    assert_eq!(snapshot.output_tokens, Some(30_500 + 35_536));
+    assert_eq!(snapshot.reasoning_tokens, Some(35_536));
+}
+
+#[test]
+fn a_hop_that_asks_for_more_without_a_token_fails_instead_of_looping() {
+    let mut live = unstored_run(1);
+    live.apply(&json!({
+        "event_type": "interaction.completed",
+        "interaction": { "status": "requires_continuation" }
+    }));
+    let snapshot = done(live.after_hop(StreamEnd::Finished));
+    assert_eq!(snapshot.status, "failed");
+    assert!(
+        snapshot
+            .error_text
+            .unwrap()
+            .contains("no continuation token")
+    );
+}
+
+#[test]
+fn a_dropped_unstored_stream_keeps_the_partial_answer_and_says_it_cannot_resume() {
+    let (tx, _rx) = mpsc::channel();
+    let mut live = unstored_run(1);
+    let stream = "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"Half an answer\"}]}}\n\n";
+    let end = read_events(Cursor::new(stream), &tx, &mut live);
+    assert!(matches!(end, StreamEnd::Closed));
+    let snapshot = done(live.after_hop(end));
+    assert_eq!(snapshot.status, "failed");
+    assert_eq!(snapshot.answer_text, "Half an answer");
+    let error = snapshot.error_text.unwrap();
+    assert!(error.starts_with("The stream ended before Gemini finished the run."));
+    assert!(error.contains("not stored on Google"));
+
+    let mut live = unstored_run(1);
+    let snapshot = done(live.after_hop(StreamEnd::Interrupted("read failed: reset".to_owned())));
+    assert!(
+        snapshot
+            .error_text
+            .unwrap()
+            .starts_with("The connection to Gemini dropped (read failed: reset).")
+    );
+}
+
+#[test]
+fn cancelling_stops_an_unstored_stream_but_not_a_background_one() {
+    let turn_id = 4_242_001;
+    let (tx, _rx) = mpsc::channel();
+    let mut live = unstored_run(turn_id);
+    live.apply(&json!({
+        "event_type": "step.start", "index": 0,
+        "step": { "type": "model_output", "content": [{ "type": "text", "text": "Kept" }] }
+    }));
+    let mut background = LiveRun::new(turn_id, "v1_xxx", "in_progress");
+
+    crate::providers::set_cancelled(turn_id, true);
+    let end = read_events(Cursor::new(RECORDED_UNSTORED_STREAM), &tx, &mut live);
+    let background_end = read_events(Cursor::new(RECORDED_UNSTORED_STREAM), &tx, &mut background);
+    crate::providers::set_cancelled(turn_id, false);
+
+    assert!(matches!(background_end, StreamEnd::Finished));
+    assert!(matches!(end, StreamEnd::Cancelled));
+    let snapshot = done(live.after_hop(end));
+    assert_eq!(snapshot.status, "cancelled");
+    assert_eq!(snapshot.answer_text, "Kept");
+    assert_eq!(snapshot.error_text, None);
 }

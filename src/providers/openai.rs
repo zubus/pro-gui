@@ -206,6 +206,11 @@ fn run_new_turn(tx: &Sender<WorkerEvent>, turn_id: i64, spec: &RequestSpec, api_
         "OpenAI",
         "Submitting background request...",
         || create_response(&client, api_key, spec),
+        || {
+            spec.previous_response_id
+                .as_deref()
+                .is_some_and(|parent| response_is_gone(&client, api_key, parent))
+        },
     ) else {
         return;
     };
@@ -269,9 +274,14 @@ fn run_poll_loop(
                 backoff = Duration::from_secs((backoff.as_secs() * 2).min(MAX_BACKOFF_SECONDS));
             }
             Err(err) => {
+                let message = if err.is_not_found() {
+                    super::run_not_found("OpenAI")
+                } else {
+                    err.message
+                };
                 let _ = tx.send(WorkerEvent::Snapshot(TurnSnapshot {
                     response_id: Some(response_id.to_owned()),
-                    ..ended_snapshot(turn_id, "failed", err.message)
+                    ..ended_snapshot(turn_id, "failed", message)
                 }));
                 break;
             }
@@ -359,6 +369,10 @@ fn retrieve_response(
         .send()
         .map_err(http::classify_transport_error)
         .and_then(http::parse_json::<ApiResponse>)
+}
+
+fn response_is_gone(client: &Client, api_key: &str, id: &str) -> bool {
+    retrieve_response(client, api_key, id).is_err_and(|err| err.is_not_found())
 }
 
 fn snapshot_from_response(

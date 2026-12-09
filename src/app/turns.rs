@@ -2,6 +2,42 @@ use std::fmt::Write as _;
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Resend {
+    Manual,
+    Automatic,
+    WithoutParent,
+}
+
+impl Resend {
+    fn note(self) -> &'static str {
+        match self {
+            Self::Manual => "Sending again...",
+            Self::Automatic => "Previous attempt failed. Sending again...",
+            Self::WithoutParent => "Sending again with the earlier messages as text...",
+        }
+    }
+
+    fn auto_retry_attempts(self, previous: Option<u8>) -> u8 {
+        match self {
+            Self::Manual => 0,
+            Self::Automatic => 1,
+            Self::WithoutParent => previous.unwrap_or(0),
+        }
+    }
+
+    fn banner(self, provider: Provider) -> String {
+        match self {
+            Self::Manual => "The failed answer is being resent.".to_owned(),
+            Self::Automatic => "The failed answer is being resent automatically.".to_owned(),
+            Self::WithoutParent => format!(
+                "{} could not find this chat's earlier replies (the API key changed or they expired), so they were sent again as text.",
+                provider.name()
+            ),
+        }
+    }
+}
+
 impl ProGuiApp {
     pub(super) fn submit_prompt(&mut self) -> bool {
         let model = openai::normalize_model(&self.composer_settings.model);
@@ -24,11 +60,12 @@ impl ProGuiApp {
             return false;
         };
 
+        let mode = providers::run_mode(&model, self.gemini_storage);
         let (parent_response_id, foreign, history) = self
             .selected_conversation()
             .map(|conversation| {
                 let ranges = self.block_ranges_for(&conversation.turns);
-                let parent = chain_parent(&conversation.turns, provider);
+                let parent = chain_parent(&conversation.turns, provider).filter(|_| mode.store());
                 let foreign =
                     foreign_exchanges(&conversation.turns, parent.as_deref(), provider, &ranges);
                 let history = if provider == Provider::Anthropic {
@@ -60,8 +97,6 @@ impl ProGuiApp {
             providers::clamp_output_tokens(&model, self.composer_settings.max_output_tokens);
         let service_tier =
             providers::request_service_tier(&model, self.composer_settings.priority).to_owned();
-        let background = providers::use_background_mode(&model);
-        let store = providers::store_responses(&model);
         let system_prompt = self
             .selected_conversation()
             .map(|conversation| conversation.system_prompt.clone())
@@ -76,8 +111,8 @@ impl ProGuiApp {
             reasoning_effort,
             reasoning_summary: providers::reasoning_summary(&model).to_owned(),
             service_tier,
-            background,
-            store,
+            background: mode.background(),
+            store: mode.store(),
             parent_response_id: parent_response_id.clone(),
         };
         let pending = &self.pending_attachments;
@@ -164,6 +199,7 @@ impl ProGuiApp {
                 service_tier: turn.service_tier.clone(),
                 history,
                 previous_response_id: parent_response_id,
+                mode,
             },
             api_key,
         );
@@ -370,7 +406,7 @@ impl ProGuiApp {
         self.viewing_block = None;
         self.block_editor = DocumentEditor::default();
 
-        self.retry_turn(turn_id, false);
+        self.retry_turn(turn_id, Resend::Manual);
         self.banner = Some(match dropped_count {
             0 => "Message edited and sent again.".to_owned(),
             1 => "Message edited and sent again. The reply below it was removed.".to_owned(),
@@ -499,47 +535,130 @@ impl ProGuiApp {
         }
     }
 
-    pub(super) fn retry_turn(&mut self, turn_id: i64, automatic: bool) {
-        let Some((turn_snapshot, system_prompt, foreign, history)) =
-            self.conversations.iter().find_map(|conversation| {
-                let index = conversation
+    fn turn_position(&self, turn_id: i64) -> Option<(usize, usize)> {
+        self.conversations
+            .iter()
+            .enumerate()
+            .find_map(|(conversation_index, conversation)| {
+                conversation
                     .turns
                     .iter()
-                    .position(|turn| turn.id == turn_id)?;
-                let turn = &conversation.turns[index];
-                let provider = Provider::of(&turn.model);
-                let ranges = self.block_ranges_for(&conversation.turns[..index]);
-                let foreign = foreign_exchanges(
-                    &conversation.turns[..index],
-                    turn.parent_response_id.as_deref(),
-                    provider,
-                    &ranges,
-                );
-                let history = if provider == Provider::Anthropic {
-                    anthropic_history(&conversation.turns[..index], &ranges)
-                } else {
-                    Vec::new()
-                };
-                Some((
-                    turn.clone(),
-                    conversation.system_prompt.clone(),
-                    foreign,
-                    history,
-                ))
+                    .position(|turn| turn.id == turn_id)
+                    .map(|turn_index| (conversation_index, turn_index))
             })
-        else {
+    }
+
+    pub(super) fn resend_without_parent(&mut self, turn_id: i64) {
+        let Some((conversation_index, turn_index)) = self.turn_position(turn_id) else {
+            return;
+        };
+        if !self.conversations[conversation_index].turns[turn_index].is_pending() {
+            return;
+        }
+        if let Err(err) = self.detach_from_chain(conversation_index, turn_index) {
+            self.apply_snapshot(TurnSnapshot {
+                turn_id,
+                response_id: None,
+                model: None,
+                status: "failed".to_owned(),
+                thinking_text: String::new(),
+                answer_text: String::new(),
+                error_text: Some(format!(
+                    "The earlier replies could not be found, and saving the message before sending it again failed: {err}"
+                )),
+                input_tokens: None,
+                output_tokens: None,
+                reasoning_tokens: None,
+            });
+            return;
+        }
+        self.retry_turn(turn_id, Resend::WithoutParent);
+    }
+
+    fn detach_from_chain(&mut self, conversation_index: usize, turn_index: usize) -> Result<()> {
+        let turns = &self.conversations[conversation_index].turns;
+        let turn = &turns[turn_index];
+        let turn_id = turn.id;
+        let own_ranges = self.db.load_turn_blocks(turn_id)?;
+        let rebuilt = turn
+            .parent_response_id
+            .as_deref()
+            .filter(|_| repository_context_of(turn, Some(own_ranges.as_slice())).is_none())
+            .and_then(|parent| {
+                let earlier = &turns[..turn_index];
+                carried_context(earlier, parent, &self.block_ranges_for(earlier))
+            })
+            .map(|context| {
+                let mut blocks = blocks_of_turn(turn, &own_ranges);
+                blocks.insert(
+                    0,
+                    PromptBlock::new(REPOSITORY_CONTEXT_LABEL.to_owned(), context),
+                );
+                assemble_blocks(&blocks, split_prompt(turn).1)
+            });
+
+        self.db.atomically(|db| match &rebuilt {
+            Some((prompt, prefix_len, ranges)) => {
+                db.update_turn_prompt(turn_id, prompt, *prefix_len, None)?;
+                db.replace_turn_blocks(turn_id, ranges)
+            }
+            None => db.clear_turn_parent(turn_id),
+        })?;
+
+        let conversation = &mut self.conversations[conversation_index];
+        let turn = &mut conversation.turns[turn_index];
+        turn.parent_response_id = None;
+        if let Some((prompt, prefix_len, _)) = rebuilt {
+            turn.prompt_text = prompt;
+            turn.prompt_prefix_len = prefix_len;
+            conversation.refresh_summary();
+        }
+        Ok(())
+    }
+
+    pub(super) fn retry_turn(&mut self, turn_id: i64, resend: Resend) {
+        let Some((conversation_index, turn_index)) = self.turn_position(turn_id) else {
             self.banner = Some("Could not find the failed turn to resend.".to_owned());
             return;
         };
-        let Some(api_key) = self.require_api_key(&turn_snapshot.model) else {
+        let model = self.conversations[conversation_index].turns[turn_index]
+            .model
+            .clone();
+        let Some(api_key) = self.require_api_key(&model) else {
             return;
         };
+        let mode = providers::run_mode(&model, self.gemini_storage);
+        let chained = self.conversations[conversation_index].turns[turn_index]
+            .parent_response_id
+            .is_some();
+        if !mode.store()
+            && chained
+            && let Err(err) = self.detach_from_chain(conversation_index, turn_index)
+        {
+            self.banner = Some(format!("Failed to prepare the resend: {err}"));
+            return;
+        }
 
-        let image_urls = match load_stored_attachments(&self.db, &turn_snapshot.attachments) {
-            Ok(stored) => stored
-                .iter()
-                .map(|(meta, bytes)| attachment_data_url(&meta.mime, bytes))
-                .collect::<Vec<_>>(),
+        let conversation = &self.conversations[conversation_index];
+        let turn_snapshot = conversation.turns[turn_index].clone();
+        let system_prompt = conversation.system_prompt.clone();
+        let provider = Provider::of(&turn_snapshot.model);
+        let earlier = &conversation.turns[..turn_index];
+        let ranges = self.block_ranges_for(earlier);
+        let foreign = foreign_exchanges(
+            earlier,
+            turn_snapshot.parent_response_id.as_deref(),
+            provider,
+            &ranges,
+        );
+        let history = if provider == Provider::Anthropic {
+            anthropic_history(earlier, &ranges)
+        } else {
+            Vec::new()
+        };
+
+        let image_urls = match stored_image_urls(&self.db, &turn_snapshot.attachments) {
+            Ok(urls) => urls,
             Err(err) => {
                 self.banner = Some(format!("Could not load an attachment to resend: {err}"));
                 return;
@@ -547,86 +666,72 @@ impl ProGuiApp {
         };
         let request_service_tier = turn_snapshot.service_tier.clone();
 
-        if let Err(err) = self.db.reset_turn_for_retry(turn_id, &request_service_tier) {
+        if let Err(err) = self
+            .db
+            .reset_turn_for_retry(turn_id, &request_service_tier, mode)
+        {
             self.banner = Some(format!("Failed to prepare the resend: {err}"));
             return;
         }
 
-        for conversation in &mut self.conversations {
-            if let Some(turn) = conversation
-                .turns
-                .iter_mut()
-                .find(|turn| turn.id == turn_id)
-            {
-                let retried_at = now_string();
-                conversation.updated_at = retried_at.clone();
-                turn.response_id = None;
-                turn.service_tier = request_service_tier.clone();
-                turn.status = "queued".to_owned();
-                turn.thinking_text.clear();
-                turn.answer_text.clear();
-                turn.error_text = None;
-                turn.input_tokens = None;
-                turn.output_tokens = None;
-                turn.reasoning_tokens = None;
-                turn.request_started_at = retried_at.clone();
-                turn.updated_at = retried_at;
-                self.answer_cache.remove(&turn.id);
-                break;
-            }
-        }
+        let retried_at = now_string();
+        let conversation = &mut self.conversations[conversation_index];
+        conversation.updated_at.clone_from(&retried_at);
+        reset_for_retry(
+            &mut conversation.turns[turn_index],
+            &request_service_tier,
+            mode,
+            &retried_at,
+        );
+        self.answer_cache.remove(&turn_id);
         self.conversations
             .sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
 
+        let auto_retry_attempts = resend.auto_retry_attempts(
+            self.runtime
+                .get(&turn_id)
+                .map(|runtime| runtime.auto_retry_attempts),
+        );
         self.runtime.insert(
             turn_id,
             TurnRuntime {
-                note: Some(if automatic {
-                    "Previous attempt failed. Sending again...".to_owned()
-                } else {
-                    "Sending again...".to_owned()
-                }),
-                auto_retry_attempts: u8::from(automatic),
+                note: Some(resend.note().to_owned()),
+                auto_retry_attempts,
             },
         );
 
         providers::spawn_new_turn(
             self.tx.clone(),
             turn_snapshot.id,
-            {
-                let provider = Provider::of(&turn_snapshot.model);
-                RequestSpec {
-                    model: turn_snapshot.model,
-                    prompt: request_prompt_for_provider(
-                        provider,
-                        foreign,
-                        turn_snapshot.prompt_text,
-                    ),
-                    images: image_urls,
-                    instructions: system_prompt,
-                    max_output_tokens: turn_snapshot.max_output_tokens,
-                    reasoning_effort: turn_snapshot.reasoning_effort,
-                    service_tier: request_service_tier,
-                    history,
-                    previous_response_id: turn_snapshot.parent_response_id,
-                }
+            RequestSpec {
+                model: turn_snapshot.model,
+                prompt: request_prompt_for_provider(provider, foreign, turn_snapshot.prompt_text),
+                images: image_urls,
+                instructions: system_prompt,
+                max_output_tokens: turn_snapshot.max_output_tokens,
+                reasoning_effort: turn_snapshot.reasoning_effort,
+                service_tier: request_service_tier,
+                history,
+                previous_response_id: turn_snapshot.parent_response_id,
+                mode,
             },
             api_key,
         );
-        self.banner = if automatic {
-            Some("The failed answer is being resent automatically.".to_owned())
-        } else {
-            Some("The failed answer is being resent.".to_owned())
-        };
+        self.banner = Some(resend.banner(provider));
     }
 
     pub(super) fn resume_pending_turns(&mut self) {
         let mut restart_orphan_turns = Vec::new();
+        let mut unstored_turns = Vec::new();
         let mut keyless = Vec::new();
 
         for conversation in &self.conversations {
             for turn in &conversation.turns {
                 if !turn.is_pending() || self.runtime.contains_key(&turn.id) {
+                    continue;
+                }
+                if !turn.store && Provider::of(&turn.model) == Provider::Gemini {
+                    unstored_turns.push(turn.id);
                     continue;
                 }
 
@@ -661,12 +766,27 @@ impl ProGuiApp {
 
         let orphan_count = restart_orphan_turns.len();
         for turn_id in restart_orphan_turns {
-            self.mark_turn_needs_manual_retry(turn_id);
+            self.mark_turn_needs_manual_retry(
+                turn_id,
+                "The app restarted before the run's response ID was saved. This turn was not resubmitted automatically to avoid creating a duplicate response. Use Send again to retry.",
+            );
+        }
+        let unstored_count = unstored_turns.len();
+        for turn_id in unstored_turns {
+            self.mark_turn_needs_manual_retry(
+                turn_id,
+                "The app closed before this run finished. The chat is not stored on Google, so the run cannot be picked up again. Use Send again to retry.",
+            );
         }
         let mut notices = Vec::new();
         if orphan_count > 0 {
             notices.push(format!(
                 "{orphan_count} pending turn(s) were marked failed after restart because no response ID had been saved yet. Use Send again to retry manually."
+            ));
+        }
+        if unstored_count > 0 {
+            notices.push(format!(
+                "{unstored_count} Gemini run(s) stopped when the app closed. They were not stored on Google, so use Send again to run them."
             ));
         }
         if !keyless.is_empty() {
@@ -698,6 +818,7 @@ impl ProGuiApp {
                     }
                 }
                 WorkerEvent::Snapshot(snapshot) => self.apply_snapshot(snapshot),
+                WorkerEvent::ParentMissing { turn_id } => self.resend_without_parent(turn_id),
             }
         }
     }
@@ -769,12 +890,12 @@ impl ProGuiApp {
         }
 
         if let Some(turn_id) = retry_after_update {
-            self.retry_turn(turn_id, true);
+            self.retry_turn(turn_id, Resend::Automatic);
         }
     }
 
-    pub(super) fn mark_turn_needs_manual_retry(&mut self, turn_id: i64) {
-        let message = "The app restarted before the run's response ID was saved. This turn was not resubmitted automatically to avoid creating a duplicate response. Use Send again to retry.".to_owned();
+    pub(super) fn mark_turn_needs_manual_retry(&mut self, turn_id: i64, message: &str) {
+        let message = message.to_owned();
         let snapshot = TurnSnapshot {
             turn_id,
             response_id: None,
@@ -860,15 +981,35 @@ pub(super) fn apply_snapshot_to_turn(
         && auto_resend_failed_answers
         && auto_retry_attempts == 0
 }
+fn reset_for_retry(turn: &mut Turn, service_tier: &str, mode: RunMode, retried_at: &str) {
+    turn.response_id = None;
+    service_tier.clone_into(&mut turn.service_tier);
+    turn.background = mode.background();
+    turn.store = mode.store();
+    "queued".clone_into(&mut turn.status);
+    turn.thinking_text.clear();
+    turn.answer_text.clear();
+    turn.error_text = None;
+    turn.input_tokens = None;
+    turn.output_tokens = None;
+    turn.reasoning_tokens = None;
+    retried_at.clone_into(&mut turn.request_started_at);
+    retried_at.clone_into(&mut turn.updated_at);
+}
+
+fn stored_image_urls(db: &Database, attachments: &[AttachmentMeta]) -> Result<Vec<String>> {
+    Ok(load_stored_attachments(db, attachments)?
+        .iter()
+        .map(|(meta, bytes)| attachment_data_url(&meta.mime, bytes))
+        .collect())
+}
+
 pub(super) fn chain_parent(turns: &[Turn], provider: Provider) -> Option<String> {
     turns
         .iter()
         .rev()
-        .find(|turn| {
-            turn.status == "completed"
-                && turn.response_id.is_some()
-                && Provider::of(&turn.model) == provider
-        })
+        .find(|turn| turn.status == "completed" && Provider::of(&turn.model) == provider)
+        .filter(|turn| turn.store)
         .and_then(|turn| turn.response_id.clone())
 }
 
@@ -888,7 +1029,8 @@ pub(super) fn foreign_exchanges(
 
     let mut exchanges = String::new();
     for turn in &turns[start..] {
-        if turn.status != "completed" || Provider::of(&turn.model) == provider {
+        let carried = parent.is_some() && Provider::of(&turn.model) == provider;
+        if turn.status != "completed" || carried {
             continue;
         }
         let images = match turn.attachments.len() {
@@ -907,7 +1049,7 @@ pub(super) fn foreign_exchanges(
         return exchanges;
     }
     format!(
-        "Earlier messages in this conversation were answered by another model, so they are not in your history. Here they are for context:\n\n{exchanges}The new message follows.\n\n---\n\n"
+        "Earlier messages in this conversation are not in your history. Here they are for context:\n\n{exchanges}The new message follows.\n\n---\n\n"
     )
 }
 
@@ -985,6 +1127,44 @@ pub(super) fn chain_carries(turns: &[Turn], parent: &str, packed: &str) -> bool 
         next = turn.parent_response_id.as_deref();
     }
     false
+}
+
+pub(super) fn carried_context(
+    turns: &[Turn],
+    parent: &str,
+    ranges: &HashMap<i64, Vec<BlockRange>>,
+) -> Option<String> {
+    let mut next = Some(parent);
+    for _ in 0..turns.len() {
+        let id = next?;
+        let turn = turns
+            .iter()
+            .find(|turn| turn.response_id.as_deref() == Some(id))?;
+        if let Some(context) = repository_context_of(turn, ranges.get(&turn.id).map(Vec::as_slice))
+        {
+            return Some(context.to_owned());
+        }
+        next = turn.parent_response_id.as_deref();
+    }
+    None
+}
+
+pub(super) fn repository_context_of<'a>(
+    turn: &'a Turn,
+    ranges: Option<&[BlockRange]>,
+) -> Option<&'a str> {
+    if let Some(ranges) = ranges.filter(|ranges| !ranges.is_empty()) {
+        return ranges
+            .iter()
+            .find(|range| range.label == REPOSITORY_CONTEXT_LABEL)
+            .and_then(|range| turn.prompt_text.get(range.start..range.end));
+    }
+    let prefix = split_prompt(turn).0;
+    prefix.starts_with(PACKED_CONTEXT_HEADER).then(|| {
+        prefix
+            .strip_suffix(PACKED_CONTEXT_SEPARATOR)
+            .unwrap_or(prefix)
+    })
 }
 
 pub(super) fn split_prompt(turn: &Turn) -> (&str, &str) {

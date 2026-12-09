@@ -172,7 +172,11 @@ impl ProGuiApp {
                                 if turn.is_pending()
                                     && ui
                                         .small_button("Cancel run")
-                                        .on_hover_text("Ask the API to stop this background run.")
+                                        .on_hover_text(if turn.background {
+                                            "Ask the API to stop this background run."
+                                        } else {
+                                            "Close the connection to stop this run."
+                                        })
                                         .clicked()
                                 {
                                     action = Some(TurnAction::Cancel(turn.id));
@@ -551,7 +555,7 @@ impl ProGuiApp {
 
         if let Some(action) = turn_action {
             match action {
-                TurnAction::Retry(turn_id) => self.retry_turn(turn_id, false),
+                TurnAction::Retry(turn_id) => self.retry_turn(turn_id, Resend::Manual),
                 TurnAction::Cancel(turn_id) => self.cancel_turn(turn_id),
                 TurnAction::BeginEdit(turn_id) => self.begin_turn_edit(turn_id),
                 TurnAction::CancelEdit => {

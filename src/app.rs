@@ -17,9 +17,9 @@ use crate::context as repoctx;
 use crate::db::Database;
 use crate::docedit::DocumentEditor;
 use crate::models::{
-    AttachmentMeta, BlockRange, Conversation, Folder, HistoryMessage, HistoryRole, NewTurn,
-    PromptBlock, RequestSpec, Turn, TurnSnapshot, WorkerEvent, format_compact_count, now_string,
-    title_from_prompt,
+    AttachmentMeta, BlockRange, Conversation, Folder, GeminiStorage, HistoryMessage, HistoryRole,
+    NewTurn, PromptBlock, RequestSpec, RunMode, Turn, TurnSnapshot, WorkerEvent,
+    format_compact_count, now_string, title_from_prompt,
 };
 use crate::providers::{self, AttemptEvent, Provider, openai};
 
@@ -71,6 +71,7 @@ pub struct ProGuiApp {
     render_latex_blocks: bool,
     auto_resend_failed_answers: bool,
     use_priority_processing: bool,
+    gemini_storage: GeminiStorage,
     enter_sends: bool,
     show_request_chips: bool,
     font_size: f32,
@@ -361,6 +362,7 @@ impl ProGuiApp {
             render_latex_blocks: settings.render_latex_blocks,
             auto_resend_failed_answers: settings.auto_resend_failed_answers,
             use_priority_processing: settings.use_priority_processing,
+            gemini_storage: settings.gemini_storage,
             enter_sends: settings.enter_sends,
             show_request_chips: settings.show_request_chips,
             font_size: settings.font_size,
