@@ -1016,3 +1016,44 @@ fn table_columns_shrink_toward_their_longest_word_only_when_needed() {
             .all(|(width, min)| *width >= min)
     );
 }
+
+#[test]
+fn each_platform_keeps_its_data_in_the_usual_place() {
+    let home = PathBuf::from("/home/al");
+    let no_variables = |_: &str| None;
+    assert_eq!(
+        data_directory("macos", Some(home.clone()), no_variables),
+        Some(home.join("Library/Application Support/Pro GUI"))
+    );
+    assert_eq!(
+        data_directory("linux", Some(home.clone()), no_variables),
+        Some(home.join(".local/share").join("pro-gui"))
+    );
+    let xdg = |name: &str| (name == "XDG_DATA_HOME").then(|| "/data".into());
+    assert_eq!(
+        data_directory("linux", Some(home.clone()), xdg),
+        Some(PathBuf::from("/data").join("pro-gui"))
+    );
+    let appdata = |name: &str| (name == "APPDATA").then(|| r"C:\Users\al\AppData\Roaming".into());
+    assert_eq!(
+        data_directory("windows", Some(home.clone()), appdata),
+        Some(PathBuf::from(r"C:\Users\al\AppData\Roaming").join("Pro GUI"))
+    );
+    assert_eq!(
+        data_directory("windows", Some(home.clone()), no_variables),
+        None
+    );
+    assert_eq!(data_directory("linux", None, no_variables), None);
+
+    let empty = |_: &str| Some(std::ffi::OsString::new());
+    assert_eq!(
+        data_directory("linux", Some(home.clone()), empty),
+        Some(home.join(".local/share").join("pro-gui")),
+        "an empty XDG_DATA_HOME must not move the data to the current folder"
+    );
+    assert_eq!(data_directory("windows", Some(home), empty), None);
+    assert_eq!(
+        data_directory("macos", Some(PathBuf::new()), no_variables),
+        None
+    );
+}

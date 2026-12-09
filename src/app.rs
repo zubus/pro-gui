@@ -1,6 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -885,20 +884,33 @@ impl eframe::App for ProGuiApp {
 }
 
 fn database_path() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        let base = if cfg!(target_os = "macos") {
-            PathBuf::from(&home).join("Library/Application Support/Pro GUI")
-        } else {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&home).join(".local/share"))
-                .join("pro-gui")
-        };
-        if std::fs::create_dir_all(&base).is_ok() {
-            return base.join("pro_gui.sqlite3");
-        }
+    let base = data_directory(std::env::consts::OS, std::env::home_dir(), |name| {
+        std::env::var_os(name)
+    });
+    match base {
+        Some(base) if std::fs::create_dir_all(&base).is_ok() => base.join("pro_gui.sqlite3"),
+        _ => PathBuf::from("pro_gui.sqlite3"),
     }
-    PathBuf::from("pro_gui.sqlite3")
+}
+
+fn data_directory(
+    os: &str,
+    home: Option<PathBuf>,
+    variable: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let set = |name: &str| {
+        variable(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = home.filter(|home| !home.as_os_str().is_empty());
+    match os {
+        "windows" => set("APPDATA").map(|appdata| appdata.join("Pro GUI")),
+        "macos" => home.map(|home| home.join("Library/Application Support/Pro GUI")),
+        _ => set("XDG_DATA_HOME")
+            .or_else(|| home.map(|home| home.join(".local/share")))
+            .map(|base| base.join("pro-gui")),
+    }
 }
 
 fn relative_time(value: &str) -> String {

@@ -1182,30 +1182,34 @@ pub(super) fn split_prompt(turn: &Turn) -> (&str, &str) {
 }
 
 pub(super) fn notify_completion(chat_title: &str, answer_text: &str) {
-    let title = "Pro GUI";
     let subtitle = format!("Reply completed in {chat_title}");
     let body = truncate_text(&answer_text.replace('\n', " "), 120);
+    show_notification("Pro GUI", &subtitle, &body);
+}
 
-    #[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+fn show_notification(title: &str, subtitle: &str, body: &str) {
+    let script = format!(
+        "display notification {} with title {} subtitle {}\nbeep 1",
+        apple_script_string(body),
+        apple_script_string(title),
+        apple_script_string(subtitle),
+    );
+    if let Ok(mut child) = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .spawn()
     {
-        let script = format!(
-            "display notification {} with title {} subtitle {}\nbeep 1",
-            apple_script_string(&body),
-            apple_script_string(title),
-            apple_script_string(&subtitle),
-        );
-        if let Ok(mut child) = Command::new("osascript").arg("-e").arg(script).spawn() {
-            std::thread::spawn(move || child.wait());
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\x07");
-        let _ = (title, subtitle, body);
+        std::thread::spawn(move || child.wait());
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn show_notification(_title: &str, _subtitle: &str, _body: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\x07");
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn apple_script_string(value: &str) -> String {
     format!(
         "\"{}\"",

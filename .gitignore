@@ -4,6 +4,7 @@
 /.github/**
 !/.github/workflows/
 !/.github/workflows/ci.yml
+!/.github/workflows/release.yml
 !/.github/pull_request_template.md
 !/.github/CODEOWNERS
 !/Cargo.toml

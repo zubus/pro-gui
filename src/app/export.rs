@@ -25,11 +25,11 @@ pub(super) fn slugify_title(title: &str) -> String {
 }
 
 pub(super) fn export_directory() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        let downloads = PathBuf::from(home).join("Downloads");
-        if downloads.is_dir() {
-            return downloads;
-        }
+    if let Some(downloads) = std::env::home_dir()
+        .map(|home| home.join("Downloads"))
+        .filter(|downloads| downloads.is_dir())
+    {
+        return downloads;
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }

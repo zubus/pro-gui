@@ -21,7 +21,9 @@ It works only with your own API keys. Chats, settings and keys stay in a local S
 
 ## Getting started
 
-You need Rust 1.88 or newer, which you can install with [rustup](https://rustup.rs).
+Ready to run builds for macOS, Linux and Windows are on the [Releases](https://github.com/zubus/pro-gui/releases) page. They are not signed, so macOS and Windows ask you to confirm the first time you open them.
+
+To build it yourself, you need Rust 1.88 or newer, which you can install with [rustup](https://rustup.rs).
 
 ```sh
 git clone https://github.com/zubus/pro-gui.git
@@ -36,15 +38,16 @@ Once the window opens:
 3. Pick a model below the message box, write your prompt and send it with Cmd+Enter.
 4. To include code from a project, press Cmd+E, choose the folder and tick the files you want.
 
-On Linux, use Ctrl wherever this guide says Cmd. Cmd+/ lists every shortcut.
+On Linux and Windows, use Ctrl wherever this guide says Cmd. Cmd+/ lists every shortcut.
 
 ## Your data
 
 Everything lives in a single SQLite file:
 
 ```
-macOS   ~/Library/Application Support/Pro GUI/pro_gui.sqlite3
-Linux   ~/.local/share/pro-gui/pro_gui.sqlite3
+macOS     ~/Library/Application Support/Pro GUI/pro_gui.sqlite3
+Linux     ~/.local/share/pro-gui/pro_gui.sqlite3
+Windows   %APPDATA%\Pro GUI\pro_gui.sqlite3
 ```
 
 API keys are stored there in plain text, so keep the file private. Exports and database backups are saved to your Downloads folder.

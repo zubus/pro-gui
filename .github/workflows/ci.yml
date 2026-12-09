@@ -14,12 +14,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Test
-    runs-on: macos-latest
-    timeout-minutes: 30
+  platform:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Keep the line endings of the repository
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -35,3 +43,14 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets --locked
+
+  test:
+    name: Test
+    if: always()
+    needs: platform
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that each platform passed
+        env:
+          RESULT: ${{ needs.platform.result }}
+        run: test "$RESULT" = "success"
