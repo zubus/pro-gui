@@ -278,20 +278,20 @@ fn paint_turn(turn: &Turn, query: &str, current: Option<usize>) -> (usize, bool)
     let _ = ctx.run(raw, |ctx| {
         CentralPanel::default().show(ctx, |ui| {
             let mut search = InChatSearchRender::new(query, current, current.is_some());
-            ProGuiApp::render_turn(
-                ui,
-                turn,
-                None,
-                true,
-                true,
-                false,
-                true,
-                0,
-                &mut editing,
-                &mut search,
-                &mut answer_cache,
-                &textures,
-            );
+            let mut selection = TranscriptSelection::default();
+            let mut scope = TurnScope {
+                options: RenderOptions {
+                    markdown: true,
+                    latex: true,
+                    request_chips: false,
+                },
+                editing: &mut editing,
+                search: &mut search,
+                answer_cache: &mut answer_cache,
+                textures: &textures,
+                selection: &mut selection,
+            };
+            ProGuiApp::render_turn(ui, turn, None, 0, &mut scope);
             seen = search.seen_matches;
             scrolled = search.scrolled_to_current;
         });
@@ -935,4 +935,84 @@ fn unchanged_context_is_recognised_only_along_the_real_chain() {
         "# Repository context: app\nchanged"
     ));
     assert!(!chain_carries(&turns, "resp_3", packed));
+}
+
+fn composer_height(text: &str, max_height: f32) -> f32 {
+    let ctx = Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    let mut text = text.to_owned();
+    let mut editor = DocumentEditor::default();
+    let mut height = 0.0;
+    for _ in 0..2 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                height = ui
+                    .scope(|ui| {
+                        render_big_text(
+                            ui,
+                            &mut text,
+                            &mut editor,
+                            "composer_input",
+                            TextBox::Growing {
+                                min_rows: COMPOSER_MIN_ROWS,
+                                max_height,
+                            },
+                            None,
+                            "",
+                        )
+                    })
+                    .response
+                    .rect
+                    .height();
+            });
+        });
+    }
+    height
+}
+
+#[test]
+fn the_composer_grows_with_its_text_and_stops_at_its_limit() {
+    let empty = composer_height("", 300.0);
+    let one_line = composer_height("short question", 300.0);
+    let eight_lines = composer_height(&"a line of text\n".repeat(8), 300.0);
+    let huge = composer_height(&"a line of text\n".repeat(400), 300.0);
+
+    assert!(empty > 40.0, "the empty composer collapsed to {empty}");
+    assert_eq!(one_line, empty, "a short message must not change the size");
+    assert!(
+        eight_lines > empty + 60.0,
+        "eight lines ({eight_lines}) did not grow past the empty size ({empty})"
+    );
+    assert!(
+        (huge - 300.0).abs() < 1.0,
+        "a long draft must stop at the limit and scroll, got {huge}"
+    );
+}
+
+#[test]
+fn table_columns_shrink_toward_their_longest_word_only_when_needed() {
+    assert_eq!(
+        column_widths(&[100.0, 200.0], &[50.0, 60.0], 400.0),
+        vec![100.0, 200.0]
+    );
+    assert_eq!(
+        column_widths(&[300.0, 500.0], &[150.0, 200.0], 300.0),
+        vec![150.0, 200.0]
+    );
+    let squeezed = column_widths(&[300.0, 500.0], &[100.0, 100.0], 500.0);
+    assert!((squeezed.iter().sum::<f32>() - 500.0).abs() < 0.01);
+    assert!(squeezed[1] > squeezed[0]);
+    assert!(
+        squeezed
+            .iter()
+            .zip([100.0, 100.0])
+            .all(|(width, min)| *width >= min)
+    );
 }
