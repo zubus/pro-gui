@@ -1,6 +1,6 @@
 [package]
 name = "pro-gui"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Rust desktop client for long-running LLM reasoning with OpenAI, Gemini and Claude"
