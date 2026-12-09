@@ -7,7 +7,7 @@ impl ProGuiApp {
         let mut editor = std::mem::take(&mut self.composer_editor);
         let mut send_requested = false;
         let mut composer_focused = false;
-        TopBottomPanel::bottom("composer")
+        let panel = TopBottomPanel::bottom("composer")
             .frame(Frame::default().fill(CANVAS).inner_margin(Margin {
                 left: 0,
                 right: 0,
@@ -43,30 +43,24 @@ impl ProGuiApp {
                                     "Message {}...  (paste or drop images and PDFs to attach)",
                                     providers::model_display_name(&self.composer_settings.model)
                                 );
-                                let composer_height = 88.0;
                                 let return_key = self.enter_sends.then(|| {
                                     egui::KeyboardShortcut::new(
                                         egui::Modifiers::SHIFT,
                                         egui::Key::Enter,
                                     )
                                 });
-                                let response = ui
-                                    .allocate_ui_with_layout(
-                                        egui::vec2(ui.available_width(), composer_height),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            render_big_text(
-                                                ui,
-                                                &mut self.composer,
-                                                &mut editor,
-                                                "composer_input",
-                                                composer_height,
-                                                return_key,
-                                                &hint_text,
-                                            )
-                                        },
-                                    )
-                                    .inner;
+                                let response = render_big_text(
+                                    ui,
+                                    &mut self.composer,
+                                    &mut editor,
+                                    "composer_input",
+                                    TextBox::Growing {
+                                        min_rows: COMPOSER_MIN_ROWS,
+                                        max_height: composer_max_height(ctx),
+                                    },
+                                    return_key,
+                                    &hint_text,
+                                );
                                 let composer_has_focus = response.has_focus() || editor.focused;
                                 if bigtext::needs_document_editor(&self.composer) {
                                     ui.add_space(4.0);
@@ -128,6 +122,11 @@ impl ProGuiApp {
                 });
             });
 
+        let height = panel.response.rect.height();
+        if (height - self.composer_panel_height).abs() > 0.5 {
+            self.composer_panel_height = height;
+            ctx.request_discard("the composer changed height");
+        }
         self.composer_editor = editor;
         self.composer_focused = composer_focused;
         if send_requested {
@@ -179,8 +178,15 @@ impl ProGuiApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 let before = (block.text.len(), editor.revision);
-                let response =
-                    render_big_text(ui, &mut block.text, editor, "block-viewer", 460.0, None, "");
+                let response = render_big_text(
+                    ui,
+                    &mut block.text,
+                    editor,
+                    "block-viewer",
+                    TextBox::Fixed { height: 460.0 },
+                    None,
+                    "",
+                );
                 if response.changed() || before != (block.text.len(), editor.revision) {
                     block.refresh_lines();
                 }
@@ -669,25 +675,55 @@ pub(super) fn paste_label(text: &str) -> String {
     truncate_single_line_text(first, 44)
 }
 
+pub(super) const COMPOSER_MIN_ROWS: usize = 3;
+
+pub(super) fn composer_max_height(ctx: &Context) -> f32 {
+    (ctx.content_rect().height() * 0.45).max(160.0)
+}
+
+const FIXED_BOX_ROWS: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum TextBox {
+    Growing { min_rows: usize, max_height: f32 },
+    Fixed { height: f32 },
+}
+
 pub(super) fn render_big_text(
     ui: &mut egui::Ui,
     text: &mut String,
     editor: &mut DocumentEditor,
     salt: &'static str,
-    height: f32,
+    size: TextBox,
     return_key: Option<egui::KeyboardShortcut>,
     hint: &str,
 ) -> egui::Response {
+    let (height, min_rows, area) = match size {
+        TextBox::Growing {
+            min_rows,
+            max_height,
+        } => (
+            max_height,
+            min_rows,
+            ScrollArea::vertical()
+                .min_scrolled_height(max_height)
+                .auto_shrink([false, true]),
+        ),
+        TextBox::Fixed { height } => (
+            height,
+            FIXED_BOX_ROWS,
+            ScrollArea::vertical().auto_shrink([false, false]),
+        ),
+    };
     if !bigtext::needs_document_editor(text) {
-        let response = ScrollArea::vertical()
+        let response = area
             .id_salt(salt)
             .max_height(height)
-            .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut widget = TextEdit::multiline(text)
                     .id_salt((salt, "edit"))
                     .desired_width(f32::INFINITY)
-                    .desired_rows(5)
+                    .desired_rows(min_rows)
                     .hint_text(hint);
                 if let Some(shortcut) = return_key {
                     widget = widget.return_key(shortcut);

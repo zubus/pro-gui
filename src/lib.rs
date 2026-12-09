@@ -3,6 +3,7 @@ mod bigtext;
 pub mod context;
 mod db;
 mod docedit;
+mod markdown;
 pub mod models;
 pub mod providers;
 

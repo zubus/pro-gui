@@ -1,21 +1,43 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RenderOptions {
+    pub(super) markdown: bool,
+    pub(super) latex: bool,
+    pub(super) request_chips: bool,
+}
+
+pub(super) struct TurnScope<'a, 'q> {
+    pub(super) options: RenderOptions,
+    pub(super) editing: &'a mut Option<TurnEdit>,
+    pub(super) search: &'a mut InChatSearchRender<'q>,
+    pub(super) answer_cache: &'a mut HashMap<i64, CachedAnswerBlocks>,
+    pub(super) textures: &'a HashMap<i64, Option<TextureHandle>>,
+    pub(super) selection: &'a mut TranscriptSelection,
+}
+
 impl ProGuiApp {
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn render_turn(
         ui: &mut egui::Ui,
         turn: &Turn,
         runtime: Option<&TurnRuntime>,
-        render_markdown_answers: bool,
-        render_latex_blocks: bool,
-        show_request_chips: bool,
-        is_last_turn: bool,
         turns_below: usize,
-        editing: &mut Option<TurnEdit>,
-        in_chat_search: &mut InChatSearchRender<'_>,
-        answer_cache: &mut HashMap<i64, CachedAnswerBlocks>,
-        attachment_textures: &HashMap<i64, Option<TextureHandle>>,
+        scope: &mut TurnScope<'_, '_>,
     ) -> Option<TurnAction> {
+        let is_last_turn = turns_below == 0;
+        let TurnScope {
+            options,
+            editing,
+            search: in_chat_search,
+            answer_cache,
+            textures: attachment_textures,
+            selection,
+        } = scope;
+        let RenderOptions {
+            markdown: render_markdown_answers,
+            latex: render_latex_blocks,
+            request_chips: show_request_chips,
+        } = *options;
         let is_editing = editing.as_ref().is_some_and(|edit| edit.turn_id == turn.id);
         let column = ui.available_width();
         let user_width = if is_editing {
@@ -103,7 +125,7 @@ impl ProGuiApp {
                                     action = Some(edit_action);
                                 }
                             }
-                            None => render_user_prompt(ui, turn, in_chat_search),
+                            None => render_user_prompt(ui, turn, in_chat_search, selection),
                         }
                     });
             });
@@ -267,11 +289,17 @@ impl ProGuiApp {
                                     let (preview, _) =
                                         truncate_multiline(latest_thought(&turn.thinking_text), 600, 8);
                                     if render_markdown_answers {
-                                        let blocks =
-                                            parse_answer_blocks(&preview, render_latex_blocks);
+                                        let document =
+                                            crate::markdown::parse(&preview, math_for(render_latex_blocks));
                                         let mut no_search =
                                             InChatSearchRender::new("", None, false);
-                                        render_answer_blocks(ui, &blocks, &mut no_search);
+                                        render_document(
+                                            ui,
+                                            &document,
+                                            egui::Id::new(("latest-thought", turn.id)),
+                                            &mut no_search,
+                                            None,
+                                        );
                                     } else {
                                         ui.label(
                                             RichText::new(preview)
@@ -284,13 +312,16 @@ impl ProGuiApp {
 
                         if let Some(error) = &turn.error_text {
                             ui.add_space(8.0);
-                            render_highlighted_label(
+                            render_plain(
                                 ui,
                                 error,
-                                0.0,
-                                FontFamily::Proportional,
                                 Color32::from_rgb(255, 126, 107),
                                 in_chat_search,
+                                Some(&mut Sink {
+                                    selection,
+                                    turn: turn.id,
+                                    part: Part::Error,
+                                }),
                             );
                         }
 
@@ -316,6 +347,7 @@ impl ProGuiApp {
                                 render_latex_blocks,
                                 in_chat_search,
                                 answer_cache,
+                                selection,
                             );
                         }
 
@@ -365,6 +397,7 @@ impl ProGuiApp {
                                     render_latex_blocks,
                                     in_chat_search,
                                     answer_cache,
+                                    selection,
                                 );
                             }
                         });
@@ -412,9 +445,11 @@ impl ProGuiApp {
     pub(super) fn render_main(&mut self, ctx: &Context) {
         let in_chat_match_count = self.in_chat_match_total;
         let selected_conversation_id = self.selected_conversation_id;
-        let render_markdown_answers = self.render_markdown_answers;
-        let render_latex_blocks = self.render_latex_blocks;
-        let show_request_chips = self.show_request_chips;
+        let options = RenderOptions {
+            markdown: self.render_markdown_answers,
+            latex: self.render_latex_blocks,
+            request_chips: self.show_request_chips,
+        };
         let in_chat_search = self.in_chat_search.clone();
         let in_chat_search_current = self.in_chat_search_current;
         let scroll_to_in_chat_match = self.scroll_to_in_chat_match;
@@ -426,6 +461,8 @@ impl ProGuiApp {
         let turn_heights = &mut self.turn_heights;
         let font_size = self.font_size;
         let editing = &mut self.editing_turn;
+        let selection = &mut self.transcript_selection;
+        selection.begin_frame(selected_conversation_id);
         let mut turn_action = None;
         let mut scrolled_to_in_chat_match = false;
         let mut painted_matches = 0;
@@ -456,7 +493,10 @@ impl ProGuiApp {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .stick_to_bottom(!search_render.is_active() && !is_editing_turn)
+                    .scroll_source(NO_DRAG_SCROLL)
                     .show(ui, |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        let viewport = ui.clip_rect();
                         ui.add_space(18.0);
                         let full_width = ui.available_width();
                         let content_width = column_width(full_width);
@@ -465,6 +505,7 @@ impl ProGuiApp {
                         ui.add_space(side_margin);
                         ui.vertical(|ui| {
                         ui.set_width(content_width);
+                        let column = ui.max_rect().x_range();
 
                         if conversation.turns.is_empty() {
                             Frame::default()
@@ -488,20 +529,28 @@ impl ProGuiApp {
                             ui.add_space(16.0);
                         }
 
-                        let last_turn_id = conversation.turns.last().map(|turn| turn.id);
                         let turn_count = conversation.turns.len();
+                        let scope = &mut TurnScope {
+                            options,
+                            editing: &mut *editing,
+                            search: &mut search_render,
+                            answer_cache: &mut *answer_cache,
+                            textures: attachment_textures,
+                            selection: &mut *selection,
+                        };
                         for (index, turn) in conversation.turns.iter().enumerate() {
-                            let is_last_turn = last_turn_id == Some(turn.id);
+                            let turns_below = turn_count - index - 1;
                             let layout_key = turn_layout_key(
                                 turn,
                                 content_width,
                                 font_size,
-                                (render_markdown_answers, render_latex_blocks, show_request_chips),
-                                is_last_turn,
+                                options,
+                                turns_below,
                             );
                             let skippable = !turn.is_pending()
-                                && !search_render.is_active()
-                                && editing.is_none();
+                                && !scope.search.is_active()
+                                && scope.editing.is_none()
+                                && !scope.selection.is_dragging();
                             let hidden_height = turn_heights
                                 .get(&turn.id)
                                 .filter(|(key, _)| skippable && *key == layout_key)
@@ -520,15 +569,8 @@ impl ProGuiApp {
                                         ui,
                                         turn,
                                         runtime.get(&turn.id),
-                                        render_markdown_answers,
-                                        render_latex_blocks,
-                                        show_request_chips,
-                                        is_last_turn,
-                                        turn_count - index - 1,
-                                        editing,
-                                        &mut search_render,
-                                        answer_cache,
-                                        attachment_textures,
+                                        turns_below,
+                                        scope,
                                     )
                                 });
                                 turn_heights
@@ -541,12 +583,31 @@ impl ProGuiApp {
                         }
 
                         ui.add_space(12.0);
+                        scope.selection.interact(ui, viewport, column);
                         });
                         });
                     });
                 scrolled_to_in_chat_match = search_render.scrolled_to_current;
                 painted_matches = search_render.seen_matches;
             });
+
+        let (copy, escape) = ctx.input(|input| {
+            (
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Copy)),
+                input.key_pressed(egui::Key::Escape),
+            )
+        });
+        if escape {
+            self.transcript_selection.clear();
+        } else if copy
+            && ctx.memory(|memory| memory.focused().is_none())
+            && let Some(text) = self.transcript_selection.copied_text()
+        {
+            ctx.copy_text(text);
+        }
 
         self.in_chat_match_total = painted_matches;
         if scrolled_to_in_chat_match || !is_search_active(&self.in_chat_search) {
@@ -587,6 +648,7 @@ pub(super) fn render_user_prompt(
     ui: &mut egui::Ui,
     turn: &Turn,
     search: &mut InChatSearchRender<'_>,
+    selection: &mut TranscriptSelection,
 ) {
     let (prefix, typed) = split_prompt(turn);
     if !prefix.is_empty() && !render_search_hits(ui, prefix, "attached context", search) {
@@ -644,25 +706,31 @@ pub(super) fn render_user_prompt(
     {
         return;
     } else if bigtext::contains(typed, search.query) {
-        render_highlighted_label(
+        render_plain(
             ui,
             typed,
-            0.0,
-            FontFamily::Proportional,
-            Color32::from_rgb(223, 229, 235),
+            PLAIN_TEXT,
             search,
+            Some(&mut Sink {
+                selection,
+                turn: turn.id,
+                part: Part::Prompt,
+            }),
         );
         return;
     }
 
     let (preview, truncated) = truncate_multiline(typed, 1400, 18);
-    render_highlighted_label(
+    render_plain(
         ui,
         &preview,
-        0.0,
-        FontFamily::Proportional,
-        Color32::from_rgb(223, 229, 235),
+        PLAIN_TEXT,
         search,
+        Some(&mut Sink {
+            selection,
+            turn: turn.id,
+            part: Part::Prompt,
+        }),
     );
 
     if truncated {
@@ -671,17 +739,22 @@ pub(super) fn render_user_prompt(
             .id_salt(format!("prompt-{}", turn.id))
             .default_open(false)
             .show(ui, |ui| {
-                render_highlighted_label(
+                render_plain(
                     ui,
                     typed,
-                    0.0,
-                    FontFamily::Proportional,
-                    Color32::from_rgb(223, 229, 235),
+                    PLAIN_TEXT,
                     search,
+                    Some(&mut Sink {
+                        selection,
+                        turn: turn.id,
+                        part: Part::PromptFull,
+                    }),
                 );
             });
     }
 }
+
+const PLAIN_TEXT: Color32 = Color32::from_rgb(223, 229, 235);
 
 pub(super) fn render_turn_editor(
     ui: &mut egui::Ui,
@@ -707,12 +780,16 @@ pub(super) fn render_turn_editor(
         ui.add_space(8.0);
     }
 
+    let max_height = (ui.ctx().content_rect().height() * 0.6).max(200.0);
     let response = render_big_text(
         ui,
         draft,
         editor,
         "turn-editor",
-        340.0,
+        TextBox::Growing {
+            min_rows: 5,
+            max_height,
+        },
         None,
         "Edit this message...",
     );
@@ -911,20 +988,20 @@ pub(super) fn ensure_cached_blocks<'a>(
             thinking_tokens: 0,
             thinking_tokens_exact: false,
             latex_enabled,
-            blocks: Vec::new(),
-            thinking_blocks: Vec::new(),
+            answer: Document::default(),
+            thinking: Document::default(),
         });
     let latex_changed = entry.latex_enabled != latex_enabled;
     entry.latex_enabled = latex_enabled;
 
     if latex_changed || entry.answer_len != turn.answer_text.len() {
         entry.answer_len = turn.answer_text.len();
-        entry.blocks = parse_answer_blocks(&turn.answer_text, latex_enabled);
+        entry.answer = crate::markdown::parse(&turn.answer_text, math_for(latex_enabled));
     }
     let thinking_changed = entry.thinking_len != turn.thinking_text.len();
     if latex_changed || thinking_changed {
         entry.thinking_len = turn.thinking_text.len();
-        entry.thinking_blocks = parse_answer_blocks(&turn.thinking_text, latex_enabled);
+        entry.thinking = crate::markdown::parse(&turn.thinking_text, math_for(latex_enabled));
     }
     if thinking_changed || (!entry.thinking_tokens_exact && !turn.is_pending()) {
         entry.thinking_tokens_exact = !turn.is_pending();
@@ -939,6 +1016,14 @@ pub(super) fn ensure_cached_blocks<'a>(
     entry
 }
 
+fn math_for(latex_enabled: bool) -> Math {
+    if latex_enabled {
+        Math::Render
+    } else {
+        Math::Literal
+    }
+}
+
 pub(super) fn render_answer_content(
     ui: &mut egui::Ui,
     turn: &Turn,
@@ -946,6 +1031,7 @@ pub(super) fn render_answer_content(
     latex_enabled: bool,
     search: &mut InChatSearchRender<'_>,
     answer_cache: &mut HashMap<i64, CachedAnswerBlocks>,
+    selection: &mut TranscriptSelection,
 ) {
     if search.is_active()
         && bigtext::needs_document_editor(&turn.answer_text)
@@ -957,20 +1043,24 @@ pub(super) fn render_answer_content(
         return;
     }
 
+    let mut sink = Sink {
+        selection,
+        turn: turn.id,
+        part: Part::Answer,
+    };
     if !markdown_enabled {
-        render_highlighted_label(
-            ui,
-            &turn.answer_text,
-            0.0,
-            FontFamily::Proportional,
-            Color32::from_rgb(223, 229, 235),
-            search,
-        );
+        render_plain(ui, &turn.answer_text, PLAIN_TEXT, search, Some(&mut sink));
         return;
     }
 
     let cached = ensure_cached_blocks(turn, latex_enabled, answer_cache);
-    render_answer_blocks(ui, &cached.blocks, search);
+    render_document(
+        ui,
+        &cached.answer,
+        egui::Id::new(("answer", turn.id)),
+        search,
+        Some(&mut sink),
+    );
 }
 
 pub(super) fn render_thinking_content(
@@ -980,6 +1070,7 @@ pub(super) fn render_thinking_content(
     latex_enabled: bool,
     search: &mut InChatSearchRender<'_>,
     answer_cache: &mut HashMap<i64, CachedAnswerBlocks>,
+    selection: &mut TranscriptSelection,
 ) {
     if search.is_active()
         && bigtext::needs_document_editor(&turn.thinking_text)
@@ -991,20 +1082,24 @@ pub(super) fn render_thinking_content(
         return;
     }
 
+    let mut sink = Sink {
+        selection,
+        turn: turn.id,
+        part: Part::Thinking,
+    };
     if !markdown_enabled {
-        render_highlighted_label(
-            ui,
-            &turn.thinking_text,
-            0.0,
-            FontFamily::Proportional,
-            Color32::from_rgb(223, 229, 235),
-            search,
-        );
+        render_plain(ui, &turn.thinking_text, PLAIN_TEXT, search, Some(&mut sink));
         return;
     }
 
     let cached = ensure_cached_blocks(turn, latex_enabled, answer_cache);
-    render_answer_blocks(ui, &cached.thinking_blocks, search);
+    render_document(
+        ui,
+        &cached.thinking,
+        egui::Id::new(("thinking", turn.id)),
+        search,
+        Some(&mut sink),
+    );
 }
 
 pub(super) fn truncate_multiline(
@@ -1126,15 +1221,15 @@ pub(super) fn turn_layout_key(
     turn: &Turn,
     width: f32,
     font_size: f32,
-    settings: (bool, bool, bool),
-    is_last_turn: bool,
+    options: RenderOptions,
+    turns_below: usize,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     width.to_bits().hash(&mut hasher);
     font_size.to_bits().hash(&mut hasher);
-    settings.hash(&mut hasher);
-    is_last_turn.hash(&mut hasher);
+    options.hash(&mut hasher);
+    (turns_below == 0).hash(&mut hasher);
     turn.status.hash(&mut hasher);
     turn.updated_at.hash(&mut hasher);
     turn.answer_text.len().hash(&mut hasher);

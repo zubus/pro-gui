@@ -16,6 +16,7 @@ use crate::bigtext;
 use crate::context as repoctx;
 use crate::db::Database;
 use crate::docedit::DocumentEditor;
+use crate::markdown::{Document, Math};
 use crate::models::{
     AttachmentMeta, BlockRange, Conversation, Folder, GeminiStorage, HistoryMessage, HistoryRole,
     NewTurn, PromptBlock, RequestSpec, RunMode, Turn, TurnSnapshot, WorkerEvent,
@@ -30,6 +31,7 @@ mod dialogs;
 mod export;
 mod header;
 mod markdown;
+mod selection;
 mod sidebar;
 #[cfg(test)]
 mod tests;
@@ -41,6 +43,7 @@ use attachments::*;
 use composer::*;
 use export::*;
 use markdown::*;
+use selection::{Part, TranscriptSelection};
 use theme::*;
 use turns::*;
 
@@ -96,6 +99,7 @@ pub struct ProGuiApp {
     parked_composer: Option<(String, Vec<PromptBlock>)>,
     context_reused: bool,
     composer_focused: bool,
+    composer_panel_height: f32,
     composer_settings: ComposerSettings,
     custom_model_input: Option<String>,
     custom_model_needs_focus: bool,
@@ -129,6 +133,7 @@ pub struct ProGuiApp {
     runtime: HashMap<i64, TurnRuntime>,
     answer_cache: HashMap<i64, CachedAnswerBlocks>,
     turn_heights: HashMap<i64, (u64, f32)>,
+    transcript_selection: TranscriptSelection,
     persisted_at: HashMap<i64, Instant>,
     export_job: Option<Receiver<Result<PathBuf>>>,
     image_tx: Sender<ImageResult>,
@@ -179,10 +184,11 @@ struct CachedAnswerBlocks {
     thinking_tokens: i64,
     thinking_tokens_exact: bool,
     latex_enabled: bool,
-    blocks: Vec<AnswerBlock>,
-    thinking_blocks: Vec<AnswerBlock>,
+    answer: Document,
+    thinking: Document,
 }
 
+#[derive(Debug)]
 struct InChatSearchRender<'a> {
     query: &'a str,
     current_match_index: Option<usize>,
@@ -205,17 +211,6 @@ impl<'a> InChatSearchRender<'a> {
     fn is_active(&self) -> bool {
         is_search_active(self.query)
     }
-}
-
-enum AnswerBlock {
-    Paragraph(String),
-    Code { language: String, code: String },
-    Math(String),
-    Heading { level: usize, text: String },
-    EmphasizedTitle(String),
-    Bullet(String),
-    Quote(String),
-    Spacer(f32),
 }
 
 enum TurnAction {
@@ -386,6 +381,7 @@ impl ProGuiApp {
             parked_composer: None,
             context_reused: false,
             composer_focused: false,
+            composer_panel_height: 0.0,
             composer_settings,
             custom_model_input: None,
             custom_model_needs_focus: false,
@@ -419,6 +415,7 @@ impl ProGuiApp {
             runtime: HashMap::new(),
             answer_cache: HashMap::new(),
             turn_heights: HashMap::new(),
+            transcript_selection: TranscriptSelection::default(),
             persisted_at: HashMap::new(),
             export_job: None,
             image_tx,

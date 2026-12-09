@@ -280,6 +280,7 @@ impl DocumentEditor {
         let mut response = egui::ScrollArea::both()
             .id_salt(salt)
             .max_height(height)
+            .min_scrolled_height(height)
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 self.show_viewport(ui, text, id, &font, row_height, viewport)
