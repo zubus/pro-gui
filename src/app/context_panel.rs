@@ -1124,8 +1124,10 @@ pub(super) fn render_context_empty_state(
 }
 
 pub(super) fn home_relative(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() => relative_to_home(path, &home),
+    match std::env::home_dir() {
+        Some(home) if !home.as_os_str().is_empty() => {
+            relative_to_home(path, &home.to_string_lossy())
+        }
         _ => path.to_owned(),
     }
 }

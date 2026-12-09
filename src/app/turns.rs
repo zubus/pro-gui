@@ -1206,6 +1206,7 @@ pub(super) fn notify_completion(chat_title: &str, answer_text: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn apple_script_string(value: &str) -> String {
     format!(
         "\"{}\"",
